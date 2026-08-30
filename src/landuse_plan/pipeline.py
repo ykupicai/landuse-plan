@@ -1,12 +1,20 @@
 # -*- coding: utf-8 -*-
-"""plan_case 總入口 — 串起四個接縫，逐階段 checkpoint。
+"""plan_case 總入口 — 串起四個接縫，逐階段 checkpoint 並可續跑。
 
 這一層只做編排，不做判斷。任何「怎麼算」「怎麼判」的邏輯放進 metrics / evaluate，
 不要沉澱在這裡——否則它會變成第五個沒有測試的接縫。
+
+★ 續跑的前提是**輸入指紋相符**。換了基地、換了目標分區、換了代用地面積卻沿用舊
+  checkpoint，會拿舊結果配新標題——那是無聲錯誤。指紋不符時自動重跑，不是報錯，
+  但會在 run_state 留下紀錄。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
+
+from shapely import wkt as _wkt
 
 from .context import build_context
 from .evaluate import evaluate
@@ -16,7 +24,100 @@ from .paths import DataPaths, load_data_paths
 from .report import write_comparison
 from .rules import load_ruleset
 from .runstate import RunState
+from .seams import Context, Layout, Parcel, Site
 from .site import read_site
+
+_ARTIFACTS = "artifacts"
+
+
+def _fingerprint(**kwargs) -> str:
+    raw = json.dumps(kwargs, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _art(out_dir: Path, name: str) -> Path:
+    p = out_dir / _ARTIFACTS / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _save_site(out_dir: Path, site: Site) -> None:
+    _art(out_dir, "site.json").write_text(
+        json.dumps(
+            {"wkt": site.geom.wkt, "area_m2": site.area_m2, "source": site.source, "crs": site.crs},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _load_site(out_dir: Path) -> Site:
+    d = json.loads(_art(out_dir, "site.json").read_text(encoding="utf-8"))
+    return Site(geom=_wkt.loads(d["wkt"]), area_m2=d["area_m2"], source=d["source"], crs=d["crs"])
+
+
+def _save_context(out_dir: Path, ctx: Context) -> None:
+    _art(out_dir, "context.json").write_text(
+        json.dumps(
+            {
+                "plan_area": ctx.plan_area,
+                "plan_no": ctx.plan_no,
+                "zone_source": ctx.zone_source,
+                "slope_pct": ctx.slope_pct,
+                "slope_source": ctx.slope_source,
+                "notes": list(ctx.notes),
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _load_context(out_dir: Path) -> Context:
+    d = json.loads(_art(out_dir, "context.json").read_text(encoding="utf-8"))
+    # anchors 與 neighbor_zones 在 ticket 04 之前恆為空；該票接上時一併補序列化。
+    return Context(
+        plan_area=d["plan_area"],
+        plan_no=d["plan_no"],
+        zone_source=d["zone_source"],
+        slope_pct=d["slope_pct"],
+        slope_source=d["slope_source"],
+        notes=tuple(d["notes"]),
+    )
+
+
+def _save_layouts(out_dir: Path, layouts: list[Layout]) -> None:
+    _art(out_dir, "layouts.json").write_text(
+        json.dumps(
+            [
+                {
+                    "layout_id": l.layout_id,
+                    "params": l.params,
+                    "parcels": [
+                        {"use": p.use, "wkt": p.geom.wkt, "area_m2": p.area_m2} for p in l.parcels
+                    ],
+                }
+                for l in layouts
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _load_layouts(out_dir: Path) -> list[Layout]:
+    data = json.loads(_art(out_dir, "layouts.json").read_text(encoding="utf-8"))
+    return [
+        Layout(
+            layout_id=d["layout_id"],
+            params=d["params"],
+            parcels=tuple(
+                Parcel(use=p["use"], geom=_wkt.loads(p["wkt"]), area_m2=p["area_m2"])
+                for p in d["parcels"]
+            ),
+        )
+        for d in data
+    ]
 
 
 def plan_case(
@@ -28,25 +129,60 @@ def plan_case(
     check_paths: bool = True,
     target_zone: str = "住宅區",
     substitute_land_area_m2: float = 0.0,
+    resume: bool = True,
 ) -> Path:
     """跑一次完整產線，回傳方案比較表的路徑。"""
     out_dir = Path(out_dir)
     state = RunState.load_or_create(case, out_dir)
 
+    fp = _fingerprint(
+        source=source,
+        target_zone=target_zone,
+        substitute_land_area_m2=substitute_land_area_m2,
+    )
+    if state.fingerprint and state.fingerprint != fp:
+        state.reset(f"輸入已變更（指紋 {state.fingerprint} → {fp}），捨棄舊 checkpoint 重跑")
+    state.fingerprint = fp
+
     if paths is None and check_paths:
-        paths = load_data_paths()  # 缺圖層即硬停
+        paths = load_data_paths()  # 缺圖層／缺輔助檔／直譯器失效即硬停
+        state.data["圖資版本"] = paths.versions()
+    elif not check_paths:
+        state.warn(
+            "本次執行略過資料層硬檢查（--skip-path-check）：未驗證圖資版本與可用性，"
+            "輸出不得用於送審"
+        )
 
-    site = read_site(source)
-    state.done("read_site", {"source": site.source, "area_m2": round(site.area_m2, 2)})
+    def can_skip(stage: str) -> bool:
+        return resume and stage in state.completed
 
-    context = build_context(site, paths)
-    for n in context.notes:
-        state.warn(n)
-    state.done("build_context", {"zone_source": context.zone_source})
+    # ── read_site
+    if can_skip("read_site"):
+        site = _load_site(out_dir)
+    else:
+        site = read_site(source)
+        _save_site(out_dir, site)
+        state.done("read_site", {"source": site.source, "area_m2": round(site.area_m2, 2)})
 
-    layouts = list(generate(site, context))
-    state.done("generate", {"count": len(layouts)})
+    # ── build_context
+    if can_skip("build_context"):
+        context = _load_context(out_dir)
+    else:
+        context = build_context(site, paths)
+        for n in context.notes:
+            state.warn(n)
+        _save_context(out_dir, context)
+        state.done("build_context", {"zone_source": context.zone_source})
 
+    # ── generate
+    if can_skip("generate"):
+        layouts = _load_layouts(out_dir)
+    else:
+        layouts = list(generate(site, context))
+        _save_layouts(out_dir, layouts)
+        state.done("generate", {"count": len(layouts)})
+
+    # ── evaluate（純函數，重跑成本低，不做 artifact 快取）
     ruleset = load_ruleset(plan_area=context.plan_area)
     if ruleset.layer2_missing:
         state.warn(
@@ -63,13 +199,25 @@ def plan_case(
             target_zone=target_zone,
         )
         rows.append((layout, evaluate(metrics, ruleset)))
-    state.done("evaluate", {"evaluated": len(rows)})
+    state.done(
+        "evaluate",
+        {
+            "evaluated": len(rows),
+            "結論": {r[0].layout_id: r[1].gate.status for r in rows},
+        },
+    )
 
+    # ── report
     xlsx = write_comparison(
         out_dir / "方案比較表.xlsx",
         rows,
         site_area_m2=site.area_m2,
         ruleset_desc=f"{ruleset.法源}（{ruleset.法源版本}）",
+        ruleset_sources=ruleset.sources,
+        法源查核日期=ruleset.法源查核日期,
+        layer2_missing=ruleset.layer2_missing,
+        layer2_plan_area=context.plan_area,
+        banners=tuple(state.warnings),
     )
     state.done("report", {"comparison": str(xlsx)})
     return xlsx

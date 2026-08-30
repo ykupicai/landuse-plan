@@ -46,6 +46,7 @@ class Rule:
 class RuleSet:
     法源: str
     法源版本: str
+    法源查核日期: str
     rules: tuple[Rule, ...]
     layer2_plan_area: str | None = None
     layer2_missing: bool = False
@@ -105,6 +106,7 @@ def load_ruleset(
     return RuleSet(
         法源=doc1.get("法源", ""),
         法源版本=doc1.get("法源版本", ""),
+        法源查核日期=str(doc1.get("法源查核日期", "")),
         rules=tuple(rules),
         layer2_plan_area=plan_area,
         layer2_missing=layer2_missing,

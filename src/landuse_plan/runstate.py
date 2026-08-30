@@ -21,6 +21,15 @@ class RunState:
     completed: list[str] = field(default_factory=list)
     data: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # 輸入指紋。續跑前比對；不符即捨棄舊 checkpoint。沒有這個，換了輸入卻沿用
+    # 舊中間產物會拿舊結果配新標題——無聲錯誤。
+    fingerprint: str = ""
+
+    def reset(self, reason: str) -> None:
+        self.completed = []
+        self.data = {}
+        self.warnings = [f"checkpoint 已重置：{reason}"]
+        self.save()
 
     @property
     def path(self) -> Path:

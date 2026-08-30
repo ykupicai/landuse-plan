@@ -21,7 +21,8 @@
     級別: 硬門檻
     provenance: 法條
     分子:
-      - public_facility_area_m2      # 範圍內實設公設
+      - public_facility_area_m2      # 範圍內實設公共設施用地
+      - utility_facility_area_m2     # 公用設備用地（★法定第二成分，勿漏）
       - substitute_land_area_m2      # 代用地（位於範圍外）
     分母: total_area_m2
     門檻:

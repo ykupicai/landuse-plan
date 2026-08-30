@@ -115,7 +115,24 @@ def test_evaluate為純函數_同輸入同輸出(ruleset):
     assert a == b
 
 
-def test_gate未通過時不計分(ruleset):
-    ev = evaluate(_metrics(1_000.0), ruleset)
-    assert not ev.gate.passed
-    assert ev.scores is None
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "ticket 08 尚未接上評分：evaluate() 目前無條件回 scores=None。"
+        "本測試刻意寫成 08 完成後才會通過的形式——"
+        "初版斷言『Gate 未過時 scores is None』是空斷言，因為它恆真，"
+        "ticket 08 若忘了加閘門這條測試仍然是綠的，等於給假保障。"
+    ),
+)
+def test_gate與score嚴格分離(ruleset):
+    """spec 核心紀律：只有 Gate 通過的方案才計分。
+
+    ticket 08 接上評分後移除 xfail 標記，這條就會開始真正守門。
+    """
+    未過 = evaluate(_metrics(1_000.0), ruleset)
+    assert 未過.gate.status == "不通過"
+    assert 未過.scores is None
+
+    通過 = evaluate(_metrics(4_000.0), ruleset)
+    assert 通過.gate.status == "通過"
+    assert 通過.scores is not None, "Gate 通過的方案必須計分"
