@@ -129,6 +129,10 @@ def plan_case(
     check_paths: bool = True,
     target_zone: str = "住宅區",
     substitute_land_area_m2: float = 0.0,
+    substitute_land_ratio: float | None = None,
+    building_coverage_pct: float | None = None,
+    floor_area_ratio_pct: float | None = None,
+    gen_params: dict | None = None,
     resume: bool = True,
 ) -> Path:
     """跑一次完整產線，回傳方案比較表的路徑。"""
@@ -139,6 +143,10 @@ def plan_case(
         source=source,
         target_zone=target_zone,
         substitute_land_area_m2=substitute_land_area_m2,
+        substitute_land_ratio=substitute_land_ratio,
+        building_coverage_pct=building_coverage_pct,
+        floor_area_ratio_pct=floor_area_ratio_pct,
+        gen_params=gen_params,
     )
     if state.fingerprint and state.fingerprint != fp:
         state.reset(f"輸入已變更（指紋 {state.fingerprint} → {fp}），捨棄舊 checkpoint 重跑")
@@ -181,7 +189,30 @@ def plan_case(
         # ★ target_zone 必須傳進生成器：三十四點的公設下限依變更後分區而異
         #   （住宅區 40%、工業區 30%）。不傳的話工業區案會照住宅區的 40% 生成，
         #   多劃的一成公設不加分（spec），純粹是白白吃掉可建築土地。
-        layouts, gen_report = generate_with_report(site, context, {"target_zone": target_zone})
+        gp = dict(gen_params or {})
+        gp["target_zone"] = target_zone
+        if substitute_land_ratio is not None:
+            gp["substitute_land_ratio"] = substitute_land_ratio
+        elif substitute_land_area_m2 > 0 and site.area_m2 > 0:
+            gp["substitute_land_ratio"] = substitute_land_area_m2 / site.area_m2
+        gp["building_coverage_pct"] = building_coverage_pct
+        gp["floor_area_ratio_pct"] = floor_area_ratio_pct
+        layouts, gen_report = generate_with_report(site, context, gp)
+        assumed = layouts[0].params["代用地比例_假設"] if layouts else None
+        if assumed and substitute_land_area_m2 <= 0:
+            state.warn(
+                f"生成時假設代用地佔申請變更總面積 {assumed:.1%}（三十四點「其中代用地"
+                f"≥5%」為 40% 之內的強制下限）。本次未輸入實際代用地面積，"
+                "範圍內公設僅瞄準 (40% − 代用地比例)；**代用地須實際取得並登載**，"
+                "否則三十四點與代用地比例兩項都會不通過。"
+            )
+        if building_coverage_pct is None or floor_area_ratio_pct is None:
+            state.warn(
+                "未提供建蔽率／容積率：這兩個值是計畫書「土地使用分區管制要點」的"
+                "規劃決定，非由配置幾何推算，須由案件層級輸入。"
+                "缺值會使三十九點「未完成判定」，進而使每個候選的 Gate 結論"
+                "都停在「未完成判定」。"
+            )
         _save_layouts(out_dir, layouts)
         state.done(
             "generate",

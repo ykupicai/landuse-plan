@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 from shapely import make_valid
 from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
 
 from landuse_plan.context import build_context
 from landuse_plan.generate import (
@@ -33,6 +34,7 @@ from landuse_plan.generate import (
     SWEEP_BLOCK_DEPTH_M,
     SWEEP_ROAD_TIERS,
     GenerationError,
+    _placement_targets,
     cut_piece,
     generate,
     generate_with_report,
@@ -44,8 +46,13 @@ from landuse_plan.geom_hygiene import (
     is_sliver,
     trim_spikes,
 )
-from landuse_plan.metrics import AreaClosureError, metrics_from_layout
-from landuse_plan.seams import Anchor, Context, Site, UnknownUseError
+from landuse_plan.metrics import (
+    PARK_GREEN_USES,
+    PUBLIC_FACILITY_USES,
+    AreaClosureError,
+    metrics_from_layout,
+)
+from landuse_plan.seams import VALID_USES, Anchor, Context, Site, UnknownUseError
 from landuse_plan.siting import StrategyError, load_siting_rules, resolve_direction
 from landuse_plan.subdivide import axis_options, frontage_length, plan_cuts, road_probe
 
@@ -232,10 +239,12 @@ def test_面積閉合誤差遠小於容差():
 
 
 def test_用地類別全在白名單內():
+    """`assert p.use` 是恆真的（`Parcel.__post_init__` 已把關，非白名單值根本
+    建不出來），等於空斷言。改成實質比對白名單。"""
     _site, layouts = swept("矩形")
     for l in layouts:
         for p in l.parcels:
-            assert p.use  # Parcel.__post_init__ 已把關，這裡確認確實走過
+            assert p.use in VALID_USES, f"{p.use} 不在白名單"
 
 
 # ══════════════════════════════════════════════════ 畸零地處理
@@ -348,36 +357,69 @@ def test_不得出現未臨路街廓(name):
             )
 
 
-def test_零寬度細絲不得量出幻影臨路():
-    """**無聲錯誤的教科書案例**：臨路檢核會過，但那條路不存在。
+# 道路實體部分：x >= 50。細帶沿 y=50 由 x=0 接到 x=50，寬度 w。
+def _road_with_band(w: float):
+    return unary_union([box(50, 0, 100, 100), box(0, 50 - w / 2, 50, 50 + w / 2)])
 
-    差集沿邊界會留下零寬度細絲——面積是 0（實測 road_pre 與 road_final 的面積差
-    只有 1e-15），但 `bounds` 一路伸到基地角落。對它做 5 公分外脹就成了一條
-    5 公分寬的緞帶，於是一塊**離實體道路 30 公尺、四面被其他用地包死**的畸零地
-    量到 20 公尺臨路長度而過關。
 
-    實跑踩過：不規則五邊形基地的一塊 229 ㎡ 綠地，配置時量到 14.53 公尺臨路，
-    輸出後實測離最近道路 7.83 公尺。全程沒有任何錯誤訊息。
+def _parcel_on_band(w: float):
+    """坐落在細帶上緣、離實體道路 30 公尺的地塊。"""
+    return box(0, 50 + w / 2, 20, 70)
 
-    處方同衍古〈幾何差集的隱形產物會翻轉法律判定〉第三例：**先侵蝕消痕跡，再量**。
+
+@pytest.mark.parametrize(
+    "w, 應視為臨路",
+    [
+        (0.05, False),  # 遠窄於 2×_TRACE_M，必被侵蝕掉
+        (0.19, False),  # 剛好在作用域內（斷點實測：0.19 擋、0.21 不擋）
+        (0.21, True),   # 已超過作用域——**幾何上真實存在的窄帶擋不住**
+    ],
+)
+def test_細帶臨路依寬度決定是否被侵蝕(w, 應視為臨路):
+    """★ 釘住 `_TRACE_M` 的**實際作用域**，包含它擋不住的那一側。
+
+    先前這條測試用手寫的自我接觸多邊形當測資，`make_valid` 後變成
+    `GeometryCollection`，而 `road.buffer(-trace)` **不論 trace 多少（含 0）
+    都會丟掉 1-D 零件**——真正殺死那條細絲的是 `buffer()` 的面化，不是侵蝕。
+    也就是說當時那條測試根本沒有測到 `_TRACE_M`，它是死碼。
+    改用**實體細條多邊形**才量得到侵蝕本身。
+
+    作用域：寬度 < 2×`_TRACE_M` ＝ 0.2 公尺。對 1e-13 級的差集殘渣有約 12 個
+    數量級的餘裕；但**幾何上真實存在的窄帶（≥0.2 m）擋不住**，
+    那種情形要靠上游的畸零地處理與逐零件檢查。
     """
-    # 實體道路在 x>=50；細絲沿 y=50 由 x=50 伸到 x=0，寬度為零
-    road = make_valid(
-        Polygon([(50, 0), (100, 0), (100, 100), (50, 100), (50, 50), (0, 50), (50, 50), (50, 0)])
+    road = _road_with_band(w)
+    parcel = _parcel_on_band(w)
+    assert parcel.distance(box(50, 0, 100, 100)) == pytest.approx(30.0), "測資：離實體道路 30 m"
+
+    f = frontage_length(parcel, road)
+    if 應視為臨路:
+        assert f > MIN_FRONTAGE_M, f"寬 {w} m 的細帶是真實幾何，不該被侵蝕掉（實測 {f:.2f}）"
+    else:
+        assert f == pytest.approx(0.0), f"寬 {w} m 的細帶必須被侵蝕掉（實測 {f:.2f}）"
+
+
+def test_關掉侵蝕就會量出幻影臨路():
+    """★ 注入 `trace_m=0`，證明修法一旦被移除立刻出現幻影臨路。
+
+    這是「無聲錯誤」的教科書案例：臨路檢核會過，但那條路不存在——
+    一塊離實體道路 30 公尺的地塊，靠一條 5 公分寬的帶子拿到 20 公尺臨路長度。
+    """
+    road = _road_with_band(0.05)
+    parcel = _parcel_on_band(0.05)
+
+    幻影 = frontage_length(parcel, probe=road_probe(road, trace_m=0.0))
+    assert 幻影 > MIN_FRONTAGE_M, (
+        "關掉侵蝕後必須量出幻影臨路，否則這條測試沒有在測 _TRACE_M"
     )
-    assert road.bounds[0] == 0.0, "細絲必須讓 bounds 觸及遠端，否則測資沒重現該情境"
+    assert frontage_length(parcel, road) == pytest.approx(0.0), "開著侵蝕就不該有幻影"
 
-    landlocked = box(0, 50, 20, 70)  # 坐落在細絲上，離實體道路 30 公尺
-    assert landlocked.distance(box(50, 0, 100, 100)) == pytest.approx(30.0)
 
-    幻影 = landlocked.exterior.intersection(road.buffer(0.05)).length
-    assert 幻影 > 8.0, "先確認「只外脹不侵蝕」確實會量出幻影臨路（本測試的前提）"
-
-    assert frontage_length(landlocked, road) == pytest.approx(0.0), (
-        "零寬度細絲必須先被侵蝕掉，否則不臨路的畸零地會通過臨路檢核"
-    )
-    # 侵蝕不得反過來把真正臨路的街廓也否決掉
-    assert frontage_length(box(30, 50, 50, 70), road) > 8.0
+def test_侵蝕不得誤殺真正臨路的街廓():
+    """偽陰性方向：法定下限 8 公尺的道路，10 公分侵蝕不得動到它。"""
+    road = box(0, 0, 100, 8.0)
+    blk = box(10, 8.0, 50, 40)
+    assert frontage_length(blk, road) > MIN_FRONTAGE_M
 
 
 def test_探針可預先算好重複使用():
@@ -414,12 +456,76 @@ def test_每個方案都有可建築用地():
         assert any(p.use == "住宅區" for p in l.parcels), "公設吃掉全部街廓的方案不得產出"
 
 
-def test_公設超額必須被記錄():
-    """公設超過法定下限不加分（spec），超額是損失，必須看得見。"""
-    _site, layouts = swept("矩形")
-    for l in layouts:
-        assert "公設超額_m2" in l.params
-        assert l.params["公設實際比例"] >= l.params["公設目標比例"] - 1e-6
+def test_公設不得超出規劃比例(): 
+    """★ 上界斷言。初版只斷言下界（`>= 目標 - 1e-6`），於是三個「無聲錯誤修法」
+    被改回去時 104 條測試**全綠**：
+
+    | 改回什麼 | 公設比例衝到 |
+    |---|---|
+    | 累計目標 → 各項獨立算 | **80.2%**（住宅區只剩 19.8%） |
+    | 拿掉份額重分配 | **51.6%** |
+
+    依 spec「公設面積超過法定下限不加分」，超額純粹白白吃掉可建築土地，
+    卻能通過每一道 Gate、進入評分、排名可能還不差——**沒有上界就沒有防線**。
+
+    門檻怎麼訂：對照的是**規劃**比例（本方案打算配多少），不是法定下限——
+    三十六點吃緊時規劃量本來就會高於三十四點的缺口，拿法定下限當基準會誤判。
+    實測 231 個候選跨 7 種基地，「實際 − 規劃」最大 +0.029（僅 L 形，
+    來自整塊指派與碎片併入道路）。取 0.05 留約 1.7 倍餘裕，
+    而上述兩個突變分別是 +43 與 +15 個百分點，遠在門檻之外。
+    """
+    for name in ("方形", "矩形", "L形", "U形凹多邊形", "五邊形"):
+        _site, layouts = swept(name)
+        for l in layouts:
+            實際 = l.params["公設實際比例_範圍內"]
+            規劃 = l.params["公設規劃比例"]
+            assert 實際 <= 規劃 + 0.05, (
+                f"{name}/{l.layout_id} 公設 {實際:.4f} 遠超規劃 {規劃:.4f}——"
+                "累計目標或份額重分配被移除了"
+            )
+
+
+def test_公設不得低於範圍內目標():
+    """下界仍要守：低於目標是三十四點不通過。"""
+    for name in ("方形", "矩形", "五邊形"):
+        _site, layouts = swept(name)
+        for l in layouts:
+            assert l.params["公設實際比例_範圍內"] >= l.params["公設目標比例_範圍內"] - 1e-6
+
+
+def test_份額過小必須重分配而非硬配():
+    """★ 釘住「份額重分配」這個修法本身，不透過端到端間接推論。
+
+    1 公頃方形基地、策略 C 的兒童遊樂場份額只有 163.5 ㎡，而最小街廓面積是
+    200 ㎡——硬配就是自己產出畸零地。
+    """
+    rules = load_siting_rules()
+    st = rules.strategy("C_中央公園")
+    need = 1090.0  # 實測 1 公頃方形基地的缺口量級
+    targets = _placement_targets(st, need, 200.0)
+    assert targets, "不得整批歸零"
+    assert all(v >= 200.0 for v in targets.values()), (
+        f"仍有低於最小街廓面積的份額：{sorted(targets.values())}——重分配被移除了"
+    )
+    assert sum(targets.values()) == pytest.approx(need, rel=1e-9), (
+        "重分配不得改變總量，只能改變分配"
+    )
+
+
+def test_份額全部過小時併給比例最大者():
+    """need 本身就很小：全部併給一項並提高到最小街廓面積，寧可超額也不短少
+    （短少會直接害三十四點不通過）。"""
+    rules = load_siting_rules()
+    targets = _placement_targets(rules.strategy("A_公園鄰社區"), 50.0, 200.0)
+    assert len(targets) == 1
+    assert list(targets.values())[0] == pytest.approx(200.0)
+
+
+def test_策略未配置項必須被記錄():
+    """重分配會讓某些用地消失。使用者要看得到「你要的兒童遊樂場沒有配」。"""
+    _site, layouts = swept("方形")
+    有記錄 = [l for l in layouts if l.params.get("策略未配置項")]
+    assert 有記錄, "1 公頃基地上策略 C 的兒童遊樂場必然被重分配掉，應留下記錄"
 
 
 # ══════════════════════════════════════════════════ 不得靜默降級
@@ -436,12 +542,18 @@ def test_生不出候選時明確報錯並附淘汰統計():
 
 
 def test_狹長基地的淘汰理由不得誤指為凹形():
-    """診斷指錯方向跟沒有診斷一樣糟——使用者會去改基地界線而不是調深度檔位。"""
+    """診斷指錯方向跟沒有診斷一樣糟——使用者會去改基地界線而不是調深度檔位。
+
+    ★ 初版是 try/except 沒有 else，狹長基地哪天生得出候選就會**零斷言通過**；
+      而且對訊息做 `.replace("路網無交叉","")` 之後再搜尋「凹形」是無作用的裝飾
+      （被拿掉的字串裡本來就沒有「凹形」）。這裡改成必然執行斷言。
+    """
     site = mk(NARROW)
-    try:
+    with pytest.raises(GenerationError) as e:
         generate(site, _ctx(site))
-    except GenerationError as e:
-        assert "凹形" not in str(e).split("常見成因")[0].replace("路網無交叉", "")
+    理由 = str(e.value).split("★ 全部候選被否決時")[0]
+    assert "路網無交叉" in 理由
+    assert "凹形" not in 理由, f"狹長基地不得被診斷為凹形：{理由}"
 
 
 def test_淘汰統計會逐條計數():
@@ -550,15 +662,40 @@ def test_策略可被外部檔覆寫(tmp_path):
 # ══════════════════════════════════════════════════ 規則非計算的誠實
 
 
-def test_滯洪區位載明為規則非計算():
-    """ticket 06 明列：無 DEM 時滯洪區位採規則，且輸出須載明此為規則非計算。"""
+def test_滯洪預設為地面式且不計入三十六點分子():
+    """★ 地上／地下之分會直接翻轉三十六點的判定。
+
+    依《都市計畫公共設施用地多目標使用辦法》§3③，只有**地下式**滯洪才讓公園
+    全額計入三十六點分子。三個策略的 YAML 依據描述的都是「配於基地低點以利
+    重力排放」「排水路多沿地形低處闢設」——那是**地面式**。
+    無 DEM 時根本不知道是地上或地下，預設不計入是**假性不通過**方向、
+    預設計入是**假性通過**方向，取保守側。
+    """
     _site, layouts = swept("矩形")
-    有滯洪 = [l for l in layouts if any(p.use == "公園兼滯洪池" for p in l.parcels)]
-    assert 有滯洪, "預設策略應配置公園兼滯洪池"
+    有滯洪 = [l for l in layouts if any(p.use == "滯洪池" for p in l.parcels)]
+    assert 有滯洪, "預設策略應配置地面式「滯洪池」"
+    assert not any(p.use == "公園兼滯洪池" for l in layouts for p in l.parcels), (
+        "無 DEM 時不得預設為地下式——那會讓滯洪面積全額計入三十六點分子"
+    )
+    assert "滯洪池" not in PARK_GREEN_USES, "地面式滯洪池不得計入三十六點分子"
+    assert "滯洪池" in PUBLIC_FACILITY_USES, "但它仍是三十四點的公共設施用地"
+
+
+def test_滯洪聲明須同時涵蓋區位與面積():
+    """★ 只聲明區位是不夠的。
+
+    滯洪面積實際上是「公設目標減道路後的餘額」純殘差，與 100 年重現期逕流量
+    毫無關係（實測某候選只有 254 ㎡＝基地的 0.3%）。聲明若只提區位，
+    審查者會誤以為二十二之一已經檢核過。
+    """
+    _site, layouts = swept("矩形")
+    有滯洪 = [l for l in layouts if any(p.use == "滯洪池" for p in l.parcels)]
+    assert 有滯洪
     for l in 有滯洪:
-        assert "滯洪區位聲明" in l.params
-        assert "規則" in l.params["滯洪區位聲明"]
-        assert "非高程" in l.params["滯洪區位聲明"]
+        宣告 = l.params["滯洪區位聲明"]
+        assert "規則" in 宣告 and "非高程" in 宣告, "區位須聲明為規則推定"
+        assert "面積" in 宣告 and "殘額" in 宣告, "面積同樣不是計算結果，必須一併聲明"
+        assert "二十二之一" in 宣告, "須點名尚未檢核的條次，否則會被誤認已檢核"
 
 
 def test_無錨點時區位標記為規則推定():
@@ -614,12 +751,33 @@ def test_有錨點時方案明白標示未套用為硬約束():
 # ══════════════════════════════════════════════════ 取塊工具
 
 
+# cut_piece 實際會回傳的取法名稱。★ 初版寫成 ("條帶", "角隅")，而「角隅」
+# 這個值**根本不存在**（實際是 角隅+／角隅-）；當時綠燈純粹因為測資恰好走條帶。
+CUT_MODES = ("條帶", "角隅+", "角隅-")
+
+
 def test_取塊不損失面積():
     blk = box(0, 0, 60, 60)
     piece, rest, mode = cut_piece(blk, (0.0, 1.0), 1200.0, min_width_m=12.0)
     assert abs((piece.area + rest.area) - blk.area) < 1e-6
     assert abs(piece.area - 1200.0) < 1.0
-    assert mode in ("條帶", "角隅")
+    assert mode in CUT_MODES
+
+
+def test_條帶不合格時改走角隅取法():
+    """★ 讓測資真的走到角隅分支，否則「角隅」那兩個回傳值從未被任何測試碰過。
+
+    60×60 的街廓要取 300 ㎡：整寬條帶只有 5 公尺寬（< 12 m 最小寬度），
+    必須改用角隅矩形（約 17.3×17.3）。
+    """
+    blk = box(0, 0, 60, 60)
+    out = cut_piece(blk, (0.0, 1.0), 300.0, min_width_m=12.0, min_area_m2=200.0)
+    assert out is not None, "角隅取法應能取出合格的 300 ㎡ 塊"
+    piece, rest, mode = out
+    assert mode.startswith("角隅"), f"預期走角隅分支，實際 {mode}"
+    assert mode in CUT_MODES
+    assert piece.area == pytest.approx(300.0, abs=1.0)
+    assert abs((piece.area + rest.area) - blk.area) < 1e-6
 
 
 def test_取塊寧可回None也不產生細長塊():

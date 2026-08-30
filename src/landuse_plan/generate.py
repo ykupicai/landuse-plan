@@ -61,7 +61,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from .geom_hygiene import clean_blocks, has_min_width, parts_of, sorted_parts_list
-from .metrics import PUBLIC_FACILITY_USES, UTILITY_FACILITY_USES
+from .metrics import PARK_GREEN_USES, PUBLIC_FACILITY_USES, UTILITY_FACILITY_USES
 from .seams import Context, Layout, Parcel, Site
 from .siting import (
     Direction,
@@ -93,6 +93,18 @@ SWEEP_ROAD_TIERS: tuple[tuple[str, tuple[float, ...]], ...] = (
 # 街廓最小臨路長度。低於此值視為「街廓未臨路」（spec 驗收三的退化型態）。
 # ⚠ 工程門檻，非法定門檻。
 MIN_FRONTAGE_M = 8.0
+
+# 三十四點：公設＋公用設備＋代用地合計下限（住宅區 0.40／工業區 0.30），
+# **其中代用地 ≥5% 是 40% 之內的強制下限，不是選配**。
+# 因此「範圍內」的公設只需要 (下限 − 代用地比例)；把 40% 全配在範圍內、
+# 代用地掛零，反而會讓代用地那一項判不通過，而且多吃了 5% 的可建築土地。
+# 善化案的結構（範圍內 32.70% ＋ 代用地補足到 40%）是常態。
+DEFAULT_SUBSTITUTE_LAND_RATIO = 0.05
+
+# 三十六點：公園、綠地、廣場、兒童遊樂場合計下限（占申請變更總面積）。
+# ★ 道路不計入，滯洪池（地面式）也不計入——所以它不會被道路面積「順便滿足」，
+#   必須獨立瞄準，否則會生出一批三十四點過、三十六點必敗的候選。
+PARK_GREEN_MIN_RATIO = 0.10
 
 # 一項公設在「所有街廓都比缺口大」時，最多試切幾塊才放棄改為整塊指派。
 # 排序在前的就是最符合方位偏好的，試到第 7 塊之後取到的位置已偏離策略本意，
@@ -136,6 +148,23 @@ class GenerationReport:
 
 def _rot(geom: BaseGeometry, deg: float, origin) -> BaseGeometry:
     return rotate(geom, deg, origin=origin, use_radians=False)
+
+
+def _polygonal(geom: BaseGeometry) -> BaseGeometry:
+    """只保留面幾何，丟掉 1-D 殘渣。
+
+    ★ GEOS 的交集／差集會回 `GeometryCollection`＝多邊形 ＋ 零長度或零寬度的
+      `LineString`。那些 1-D 零件**面積是 0**，所以任何以面積為基礎的檢查
+      （包括面積閉合不變式）都看不見它們，卻會原封不動被交付成一宗「用地」。
+      實測踩過：斜置基地的「滯洪池」交付為 GeometryCollection，裡面夾著一條
+      LineString。丟掉它們不影響面積，卻讓交付物是乾淨的面圖層。
+    """
+    if geom is None or geom.is_empty:
+        return geom
+    parts = parts_of(geom)
+    if not parts:
+        return geom.__class__()  # 空幾何
+    return parts[0] if len(parts) == 1 else unary_union(parts)
 
 
 def _bisect_take(work, take_box_at, target_area: float, lo: float, hi: float):
@@ -203,10 +232,33 @@ def cut_piece(
     if W <= 0 or H <= 0:
         return None
 
-    def qualified(g: BaseGeometry) -> bool:
-        if g.is_empty or g.area < min_area_m2 or not has_min_width(g, min_width_m):
+    def qualified(g: BaseGeometry, *, single_part: bool) -> bool:
+        """**逐零件**判定。
+
+        ★ 這裡曾經是一個阻擋級缺陷：對整個 `g` 呼叫 `has_min_width`，多零件時
+          只要**其中一個**夠寬就回 True；臨路則是**跨零件加總**。結果是一塊
+          `GeometryCollection` 的「綠地」通過所有防線，裡面卻藏著一條零面積的
+          `LineString`、和一塊 93 ㎡／寬度不足／臨路僅 5.84 m 的獨立碎塊——
+          而那 93 ㎡ 百分之百計入三十六點分子。
+          這正是〈幾何差集的隱形產物會翻轉法律判定〉的核心型態，
+          而本模組存在的理由就是擋它。
+        """
+        if g is None or g.is_empty:
             return False
-        return accept is None or accept(_rot(g, ang, origin=origin))
+        parts = parts_of(g)  # 只取面幾何，1-D 零件在此自動消失
+        if not parts:
+            return False
+        # 面積必須全部落在面幾何裡：有 1-D 零件代表切出了退化幾何，整個作廢
+        if abs(sum(pp.area for pp in parts) - g.area) > _AREA_EPS:
+            return False
+        if single_part and (len(parts) != 1 or g.geom_type != "Polygon"):
+            return False
+        for pp in parts:
+            if pp.area < min_area_m2 or not has_min_width(pp, min_width_m):
+                return False
+            if accept is not None and not accept(_rot(pp, ang, origin=origin)):
+                return False
+        return True
 
     # 每個取法：(名稱, 依參數產生切割矩形的函式, 參數下界, 上界)。
     # 三者的面積對參數都必須是**遞減**的（_bisect_take 的前提）。
@@ -227,8 +279,12 @@ def cut_piece(
     )
     for name, box_at, lo, hi in modes:
         cutter = _bisect_take(work, box_at, target_area, lo, hi)
-        piece, rest = work.intersection(cutter), work.difference(cutter)
-        if qualified(piece) and qualified(rest):
+        # ★ 先正規化成純面幾何再判定：1-D 殘渣面積為 0，任何面積檢查都抓不到。
+        piece = _polygonal(work.intersection(cutter))
+        rest = _polygonal(work.difference(cutter))
+        # 取出塊必須是**單一**多邊形：一宗用地被切成互不相連的兩塊，
+        # 其中一塊往往就是不臨路的畸零地。剩餘塊可多零件，但每個零件都要合格。
+        if qualified(piece, single_part=True) and qualified(rest, single_part=False):
             return _rot(piece, ang, origin=origin), _rot(rest, ang, origin=origin), name
 
     return None
@@ -294,6 +350,9 @@ def _build_one(
     road_widths: tuple[float, ...],
     strategy: Strategy,
     target_zone: str,
+    substitute_land_ratio: float,
+    building_coverage_pct: float | None,
+    floor_area_ratio_pct: float | None,
 ) -> tuple[list[Parcel], dict] | str:
     """建一個候選。成功回 `(parcels, params)`；失敗回**淘汰原因字串**（不是 None，
     也不是湊數的結果）。"""
@@ -354,9 +413,30 @@ def _build_one(
     # road_pre ＝ 道路 ＋ 畸零碎片，兩者依 YAML 規則都歸公設類用地。
     # 用它估算是保守的：最終道路只會比 road_pre 大（配置階段還會再生碎片），
     # 因此公設實際比例只會高於目標、不會低於——方向安全，不會假性違反三十四點。
+    # 碎片幾乎都會落回道路（見收尾），因此一律以 road_pre 估算；
+    # 只有在碎片另立為**非公設**用地時才扣掉，那是低估公設的保守方向。
     public_now = road_pre.area - (0.0 if _is_public(frag_use) else res.offcut_area_m2)
-    target_ratio = strategy.target_ratio(target_zone)
-    need = target_ratio * site_area - public_now
+    # ── 生成目標：三十四點與三十六點**兩條都要滿足，取嚴**
+    #
+    # 初版只瞄準三十四點，於是道路吃掉多少、公園綠地就少多少：實測 231 個候選
+    # 有 42 個（18%）三十六點必敗。方向雖然安全（假性不通過），但「生成 N 案
+    # 給使用者挑」等於打了對折。
+    total_ratio = strategy.target_ratio(target_zone)  # 已含餘裕
+    inrange_ratio = max(0.0, total_ratio - substitute_land_ratio)
+    need_total = inrange_ratio * site_area - public_now
+
+    # 三十六點：公園綠地廣場兒童遊樂場的量體。策略裡只有部分項計入分子
+    #（滯洪池不計入），因此要把目標除以「計入分子的份額」才會真的達標。
+    pg_share = sum(pl.補足比例 for pl in strategy.placements if pl.use in PARK_GREEN_USES)
+    need_parkgreen = (PARK_GREEN_MIN_RATIO + strategy.餘裕) * site_area
+    need_for_pg = need_parkgreen / pg_share if pg_share > 0 else 0.0
+
+    need = max(need_total, need_for_pg)
+    target_ratio = total_ratio
+    # **規劃**的公設比例＝已有的（道路）＋打算再配的。這是「本方案想配多少」，
+    # 與「法定下限」是兩回事：三十六點吃緊時 need 會大於三十四點的缺口。
+    # 上界斷言要對照這個值，才量得到真正的浪費（見 tests 的超額上界測試）。
+    planned_public_ratio = (public_now + max(0.0, need)) / site_area if site_area else 0.0
 
     def road_frontage_ok(g: BaseGeometry) -> bool:
         return frontage_length(g, probe=probe_pre) >= MIN_FRONTAGE_M
@@ -369,11 +449,14 @@ def _build_one(
         ——那就是自己產出畸零地（實測踩過）。
         不合格的碎塊留在池子裡不指派，收尾時自動併入道路，面積不會消失。
         """
-        return (
-            not b.is_empty
-            and b.area >= min_area
-            and has_min_width(b, min_width)
-            and road_frontage_ok(b)
+        if b is None or b.is_empty:
+            return False
+        parts = parts_of(b)
+        if not parts or abs(sum(pp.area for pp in parts) - b.area) > _AREA_EPS:
+            return False
+        return all(
+            pp.area >= min_area and has_min_width(pp, min_width) and road_frontage_ok(pp)
+            for pp in parts
         )
 
     assigned: list[tuple[str, BaseGeometry]] = []
@@ -411,11 +494,20 @@ def _build_one(
             區位依據.append(f"{pl.use}｜{d.basis}")
             if not d.computed:
                 含規則推定 = True
-            if pl.規則非計算 and pl.use == "公園兼滯洪池":
+            if pl.規則非計算 and pl.use in ("滯洪池", "公園兼滯洪池"):
                 滯洪聲明 = (
-                    "滯洪設施區位採「鄰既有排水路側」**規則**推定，"
-                    "非高程／水理計算結果（本次無 DEM）。"
-                    "報告與圖說須載明此為規則非計算。"
+                    "【滯洪設施：區位與面積都不是計算結果】"
+                    "區位採「鄰既有排水路側」**規則**推定，非高程／水理分析（本次無 DEM）；"
+                    "面積為「公設目標扣除道路後的**殘額**」，"
+                    "與 100 年重現期逕流量無關，**不得視為已檢核審議規範二十二之一**。"
+                    f"用地類別為「{pl.use}」"
+                    + (
+                        "＝地面式，不計入三十六點公園綠地廣場兒童遊樂場分子；"
+                        "若實際採地下式滯洪，改標「公園兼滯洪池」方可計入，"
+                        "但須另證開挖 ≤50%、覆土 ≥2 m 且經計畫書敘明。"
+                        if pl.use == "滯洪池"
+                        else "＝地下式，公園全額計入三十六點分子，須另證開挖 ≤50%、覆土 ≥2 m。"
+                    )
                 )
             got = 0.0
             while got < want - _AREA_EPS:
@@ -488,10 +580,18 @@ def _build_one(
     used = unary_union([g for _use, g in assigned] + buildable)
     non_block = site_geom.difference(used)
     if frag_use == "道路用地":
-        road_final, frag_geom = non_block, None
+        # 碎片就是路權的一部分，不另立宗地。
+        road_final, frag_parts = non_block, []
     else:
-        frag_geom = unary_union(list(res.offcuts) + absorbed).intersection(non_block)
-        road_final = non_block.difference(frag_geom)
+        # ★ 碎片若要另立用地（YAML 明文允許 `碎片歸屬用地: 綠地`），
+        #   它就是一宗要編定的用地，必須通過與其他用地**完全相同**的檢查。
+        #   初版直接把 union 後的碎片整塊發出去，於是會產出 2 ㎡ 的「綠地」——
+        #   而預設值是「道路用地」，讓每條退化測試都因為
+        #   `if p.use == "道路用地": continue` 而跳過它，缺陷從未曝光。
+        #   不合格的碎片留在道路裡（碎片本來多半就不合格，這是預期結果）。
+        frag_all = unary_union(list(res.offcuts) + absorbed).intersection(non_block)
+        frag_parts = [g for g in sorted_parts_list(parts_of(frag_all)) if eligible(g)]
+        road_final = non_block.difference(unary_union(frag_parts)) if frag_parts else non_block
 
     if road_final.is_empty:
         return "收尾後道路用地為空"
@@ -499,18 +599,20 @@ def _build_one(
     # ── 組裝 parcels
     parcels: list[Parcel] = []
     for use, g in assigned:
+        g = _polygonal(g)  # 交付前再保一道：宗地圖層不得含 1-D 幾何
         if not g.is_empty and g.area > _AREA_EPS:
             parcels.append(Parcel(use=use, geom=g, area_m2=g.area))
     for blk in buildable:
         parcels.append(Parcel(use=target_zone, geom=blk, area_m2=blk.area))
-    if frag_geom is not None and not frag_geom.is_empty and frag_geom.area > _AREA_EPS:
-        parcels.append(Parcel(use=frag_use, geom=frag_geom, area_m2=frag_geom.area))
+    for g in frag_parts:
+        parcels.append(Parcel(use=frag_use, geom=g, area_m2=g.area))
     parcels.append(Parcel(use="道路用地", geom=road_final, area_m2=road_final.area))
 
     if not any(p.use == target_zone for p in parcels):
         return f"無任何可建築{target_zone}（公設吃掉全部街廓）"
 
     公設面積 = sum(p.area_m2 for p in parcels if _is_public(p.use))
+    公園綠地面積 = sum(p.area_m2 for p in parcels if p.use in PARK_GREEN_USES)
     params: dict = {
         "生成器版本": GENERATOR_VERSION,
         "切分方向": axis_name,
@@ -523,9 +625,25 @@ def _build_one(
         "策略provenance": strategy.provenance,
         "策略來源檔": rules.source,
         "目標分區": target_zone,
-        "公設目標比例": round(target_ratio, 6),
-        "公設實際比例": round(公設面積 / site_area, 6) if site_area else None,
-        "公設超額_m2": round(超額, 2),
+        "代用地比例_假設": round(substitute_land_ratio, 6),
+        "公設目標比例_含代用地": round(target_ratio, 6),
+        "公設目標比例_範圍內": round(inrange_ratio, 6),
+        "公設規劃比例": round(planned_public_ratio, 6),
+        "公設實際比例_範圍內": round(公設面積 / site_area, 6) if site_area else None,
+        "公園綠地廣場兒童遊樂場比例": round(公園綠地面積 / site_area, 6) if site_area else None,
+        "公園綠地目標比例": round(PARK_GREEN_MIN_RATIO + strategy.餘裕, 6),
+        # 整塊指派造成的估計超額（下限 0；分項可能因後續縮手而抵銷）
+        "整塊指派超額_m2": round(max(0.0, 超額), 2),
+        # 真正的超額：最終公設面積減去範圍內目標。負值代表**短少**，
+        # 那是三十四點會不通過的訊號，必須看得見，不可 clamp。
+        "公設超出範圍內目標_m2": round(公設面積 - inrange_ratio * site_area, 2),
+        "建蔽率_pct": building_coverage_pct,
+        "容積率_pct": floor_area_ratio_pct,
+        "建蔽容積來源": (
+            "申請人擬訂之土地使用分區管制要點值，**非由配置幾何推算**"
+            if building_coverage_pct is not None or floor_area_ratio_pct is not None
+            else "未提供（案件層級參數，非生成器可導出；缺值會使三十九點無法判定）"
+        ),
         "街廓數": len(kept),
         "可建築街廓數": len(buildable),
         "道路刀數": len(sk.cuts),
@@ -569,6 +687,14 @@ def generate_with_report(
     """
     p = dict(params or {})
     target_zone = str(p.get("target_zone", "住宅區"))
+    substitute_land_ratio = float(
+        p.get("substitute_land_ratio", DEFAULT_SUBSTITUTE_LAND_RATIO)
+    )
+    # ★ 建蔽率／容積率**不是**生成器該算的東西：它們是計畫書「土地使用分區管制
+    #   要點」裡的規劃決定，不是從配置幾何導出的量。這裡只原樣帶進 params，
+    #   由案件層級（plan_case／CLI）提供。缺值時三十九點會是「未完成判定」。
+    building_coverage_pct = p.get("building_coverage_pct")
+    floor_area_ratio_pct = p.get("floor_area_ratio_pct")
     rules = load_siting_rules(p.get("siting_rules_path"))
 
     all_axes = axis_options(site.geom)
@@ -618,6 +744,9 @@ def generate_with_report(
             road_widths=tuple(float(w) for w in widths),
             strategy=rules.strategy(sid),
             target_zone=target_zone,
+            substitute_land_ratio=substitute_land_ratio,
+            building_coverage_pct=building_coverage_pct,
+            floor_area_ratio_pct=floor_area_ratio_pct,
         )
         if isinstance(out, str):
             _bump(rejections, out)
@@ -666,9 +795,45 @@ def generate_with_report(
             + report.summary()
             + "\n★ 全部候選被否決時，先懷疑檢核本身：正確的幾何被錯誤的量法否決，"
             "症狀與『無解』一模一樣（衍古〈幾何差集的隱形產物會翻轉法律判定〉）。\n"
-            "常見成因：基地尺度小於街廓目標深度檔位；基地為狹長或凹形使切分落空。"
+            + _suggest_params(site, depths, tiers)
         )
     return layouts, report
+
+
+def _suggest_params(site: Site, depths, tiers) -> str:
+    """落空時給**可以直接照做的數字**，不是「請調整參數」這種廢話。
+
+    使用者撞到 68 公尺斷崖時，程式原本只說「短邊小於 2×街廓深度＋路寬」，
+    卻沒告訴他該調到多少，CLI 也沒有旗標可調——違反 spec User Story 19
+    「調整生成參數而不用改程式」。
+    """
+    mrr = site.geom.minimum_rotated_rectangle
+    cs = list(mrr.exterior.coords)[:-1] if mrr.geom_type == "Polygon" else []
+    if len(cs) >= 4:
+        edges = sorted(
+            math.hypot(cs[(i + 1) % len(cs)][0] - cs[i][0], cs[(i + 1) % len(cs)][1] - cs[i][1])
+            for i in range(len(cs))
+        )
+        short = edges[0]
+    else:
+        bb = site.geom.bounds
+        short = min(bb[2] - bb[0], bb[3] - bb[1])
+    min_rw = min(min(float(w) for w in widths) for _n, widths in tiers) if tiers else 8.0
+    max_depth = (short - min_rw) / 2.0
+    ok = [d for d in depths if d <= max_depth]
+    if ok:
+        return (
+            f"本基地最小外接矩形短邊 {short:.1f} m。現有深度檔位 {sorted(depths)} 中"
+            f" {sorted(ok)} 理論上切得動，落空另有他因（見上方淘汰統計）。"
+        )
+    sug = max(5.0, max_depth)
+    return (
+        f"本基地最小外接矩形短邊 {short:.1f} m、最小路寬 {min_rw:g} m，"
+        f"因此**街廓目標深度須 ≤ {max_depth:.0f} m** 才切得出橫向道路；"
+        f"目前檔位 {sorted(depths)} 全部太深。\n"
+        f"    直接照做：CLI 加 --block-depths {sug:.0f}，"
+        f"或 API 傳 params={{'block_depths_m': [{sug:.0f}]}}。"
+    )
 
 
 def generate(site: Site, context: Context, params: dict | None = None) -> Sequence[Layout]:

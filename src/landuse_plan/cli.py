@@ -10,6 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from .generate import GenerationError
 from .paths import DataPathError
 from .pipeline import plan_case
 
@@ -25,12 +26,70 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--substitute-land-m2", type=float, default=0.0, help="代用地面積（位於申請範圍外）"
     )
+    # ── 生成參數（spec User Story 19：調整生成參數而不用改程式）
+    ap.add_argument(
+        "--block-depths",
+        default=None,
+        help="街廓目標深度檔位，逗號分隔（例：26,35）。撞到「路網無交叉」時調這個",
+    )
+    ap.add_argument(
+        "--road-tiers",
+        action="append",
+        default=None,
+        metavar="主,次,服",
+        help="道路層級寬度，可重複給多組（例：--road-tiers 20,12,8 --road-tiers 12,10,8）",
+    )
+    ap.add_argument(
+        "--strategy",
+        action="append",
+        default=None,
+        help="只跑指定的公設配置策略 id，可重複給（預設全跑）",
+    )
+    ap.add_argument("--siting-rules", default=None, help="改用另一份公設配置策略 YAML")
+    ap.add_argument(
+        "--substitute-land-ratio",
+        type=float,
+        default=None,
+        help="代用地占申請變更總面積之比例（預設 0.05；三十四點 40%% 之內的強制下限）",
+    )
+    ap.add_argument(
+        "--building-coverage",
+        type=float,
+        default=None,
+        help="建蔽率%%。申請人擬訂之管制要點值，非由配置推算；缺值三十九點無法判定",
+    )
+    ap.add_argument(
+        "--floor-area-ratio",
+        type=float,
+        default=None,
+        help="容積率%%。同上，為案件層級輸入",
+    )
     ap.add_argument(
         "--skip-path-check",
         action="store_true",
         help="略過資料層路徑硬檢查（僅供合成基地測試；正式執行不得使用）",
     )
     args = ap.parse_args(argv)
+
+    gen_params: dict = {}
+    if args.block_depths:
+        gen_params["block_depths_m"] = [float(x) for x in args.block_depths.split(",") if x.strip()]
+    if args.road_tiers:
+        tiers = []
+        for spec in args.road_tiers:
+            widths = tuple(float(x) for x in spec.split(",") if x.strip())
+            if not widths:
+                print(f"[錯誤] --road-tiers {spec!r} 解析不出寬度", file=sys.stderr)
+                return 2
+            name = "主" + "次".join([f"{widths[0]:g}"]) if len(widths) == 1 else (
+                f"主{widths[0]:g}次{widths[1]:g}服{widths[-1]:g}"
+            )
+            tiers.append((name, widths))
+        gen_params["road_tiers"] = tiers
+    if args.strategy:
+        gen_params["strategy_ids"] = list(args.strategy)
+    if args.siting_rules:
+        gen_params["siting_rules_path"] = Path(args.siting_rules)
 
     out_dir = Path(args.out) if args.out else REPO_ROOT / "outputs" / args.case
     try:
@@ -41,10 +100,18 @@ def main(argv: list[str] | None = None) -> int:
             check_paths=not args.skip_path_check,
             target_zone=args.target_zone,
             substitute_land_area_m2=args.substitute_land_m2,
+            substitute_land_ratio=args.substitute_land_ratio,
+            building_coverage_pct=args.building_coverage,
+            floor_area_ratio_pct=args.floor_area_ratio,
+            gen_params=gen_params or None,
         )
     except DataPathError as e:
         print(f"[硬停] {e}", file=sys.stderr)
         return 2
+    except GenerationError as e:
+        # 訊息內含淘汰統計與可直接照做的參數建議
+        print(f"[生不出候選] {e}", file=sys.stderr)
+        return 3
 
     print(f"完成：{xlsx}")
     print(f"狀態：{out_dir / 'run_state.json'}")
