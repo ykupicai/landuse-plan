@@ -21,10 +21,10 @@ from .evaluate import evaluate
 from .generate import generate
 from .metrics import metrics_from_layout
 from .paths import DataPaths, load_data_paths
-from .report import write_comparison
+from .report import write_comparison, write_site_analysis
 from .rules import load_ruleset
 from .runstate import RunState
-from .seams import Context, Layout, Parcel, Site
+from .seams import Anchor, Context, Layout, Parcel, Site
 from .site import read_site
 
 _ARTIFACTS = "artifacts"
@@ -63,6 +63,10 @@ def _save_context(out_dir: Path, ctx: Context) -> None:
                 "plan_area": ctx.plan_area,
                 "plan_no": ctx.plan_no,
                 "zone_source": ctx.zone_source,
+                "neighbor_zones": [dict(z) for z in ctx.neighbor_zones],
+                "anchors": [
+                    {"kind": a.kind, "wkt": a.geom.wkt, "name": a.name} for a in ctx.anchors
+                ],
                 "slope_pct": ctx.slope_pct,
                 "slope_source": ctx.slope_source,
                 "notes": list(ctx.notes),
@@ -75,11 +79,15 @@ def _save_context(out_dir: Path, ctx: Context) -> None:
 
 def _load_context(out_dir: Path) -> Context:
     d = json.loads(_art(out_dir, "context.json").read_text(encoding="utf-8"))
-    # anchors 與 neighbor_zones 在 ticket 04 之前恆為空；該票接上時一併補序列化。
     return Context(
         plan_area=d["plan_area"],
         plan_no=d["plan_no"],
         zone_source=d["zone_source"],
+        neighbor_zones=tuple(d.get("neighbor_zones") or ()),
+        anchors=tuple(
+            Anchor(kind=a["kind"], geom=_wkt.loads(a["wkt"]), name=a["name"])
+            for a in (d.get("anchors") or ())
+        ),
         slope_pct=d["slope_pct"],
         slope_source=d["slope_source"],
         notes=tuple(d["notes"]),
@@ -172,7 +180,11 @@ def plan_case(
         for n in context.notes:
             state.warn(n)
         _save_context(out_dir, context)
-        state.done("build_context", {"zone_source": context.zone_source})
+        site_analysis = write_site_analysis(out_dir / "基地分析報告.docx", site, context)
+        state.done(
+            "build_context",
+            {"zone_source": context.zone_source, "site_analysis": str(site_analysis)},
+        )
 
     # ── generate
     if can_skip("generate"):

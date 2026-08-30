@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""方案比較表輸出。
+"""方案比較表輸出，以及（ticket 04）基地分析報告輸出。
 
 ticket 01 只出 Gate 逐項結果與面積統計。三維度分數與排序由 **ticket 08** 補，
 方案間差異度警報由 **ticket 09** 補。
@@ -8,12 +8,15 @@ ticket 01 只出 Gate 逐項結果與面積統計。三維度分數與排序由 
 """
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
+from docx import Document
+from docx.shared import Pt
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .seams import Evaluation, Layout
+from .seams import Context, Evaluation, Layout, Site
 
 _WARN_FILL = PatternFill("solid", fgColor="FFF3CD")
 _FAIL_FILL = PatternFill("solid", fgColor="F8D7DA")
@@ -136,4 +139,112 @@ def write_comparison(
 
     path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
+    return path
+
+
+# ==================================================================== ticket 04
+
+
+def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
+    """基地分析報告.docx —— 對位結果、周邊分區組成、聯外道路檢核（含連接部分
+    寬度）、既有紋理錨點、坡度與口徑聲明、待人工確認清單。
+
+    ★ 坡度段落**必須逐字**載明兩個口徑（見 `context.SLOPE_METHOD_CAVEAT` /
+    `SLOPE_DEM_CAVEAT`）：條文用坵塊法、本產線是 DEM 網格坡度的替代算法，
+    以及 DEM 為 20 公尺網格且早於 2010——不論坡度是否量得到都要寫，量不到時
+    改寫「需人工確認、預設走平地分支」，不得省略警語。
+    """
+    doc = Document()
+    doc.add_heading("基地分析報告", level=0)
+
+    doc.add_heading("一、對位結果", level=1)
+    p = doc.add_paragraph()
+    p.add_run(f"基地來源：{site.source}\n")
+    p.add_run(f"基地面積：{site.area_m2:,.2f} ㎡（座標系 {site.crs}）\n")
+    p.add_run(f"都市計畫區：{context.plan_area or '未能判定，需人工確認'}\n")
+    p.add_run(f"計畫案號：{context.plan_no or '未能判定，需人工確認'}\n")
+    p.add_run(f"周邊分區資料來源：{context.zone_source}")
+    if context.zone_source.startswith("本機shp"):
+        r = p.add_run("　⚠ 本次採 2019 舊版、粗版本機圖資，截角與細長道路精度不足，"
+                       "涉及幾何門檻（如連接部分寬度≥30公尺）之判定請以縣市都發局正式圖資或"
+                       "實測覆核，不得逕行採信。")
+        r.bold = True
+
+    doc.add_heading("二、周邊都市計畫分區組成與距離", level=1)
+    if context.neighbor_zones:
+        table = doc.add_table(rows=1, cols=4)
+        table.style = "Light Grid Accent 1"
+        hdr = table.rows[0].cells
+        for i, h in enumerate(["分區", "筆數", "總面積(㎡)", "最近距離(公尺)"]):
+            hdr[i].text = h
+        for z in context.neighbor_zones:
+            row = table.add_row().cells
+            row[0].text = str(z.get("分區", ""))
+            row[1].text = str(z.get("筆數", ""))
+            row[2].text = f"{z.get('面積_m2', 0):,.1f}"
+            row[3].text = f"{z.get('最近距離_m', 0):,.1f}"
+    else:
+        doc.add_paragraph("查無周邊都市計畫分區資料。")
+
+    doc.add_heading("三、聯外道路檢核（含連接部分寬度）", level=1)
+    road_zones = [z for z in context.neighbor_zones if "臨接寬度概估_m" in z]
+    if road_zones:
+        for z in road_zones:
+            doc.add_paragraph(
+                f"「{z['分區']}」與基地相鄰（距離 {z['最近距離_m']:.1f} 公尺），"
+                f"緊鄰段落寬度概估約 {z['臨接寬度概估_m']:.1f} 公尺。",
+                style="List Bullet",
+            )
+        note = doc.add_paragraph()
+        r = note.add_run(
+            "⚠ 寬度為「2×局部面積/局部周長」粗估（對狹長矩形近似成立），僅供初步檢核，"
+            "不得作為審議規範十三點「連接部分最小寬度」等法定門檻的精確依據；"
+            "精確寬度須以圖台正式圖資或實測地形圖為準。"
+        )
+        note.italic = True
+    else:
+        doc.add_paragraph("基地邊界 2 公尺範圍內未偵測到直接相鄰的道路用地分區，需人工現場確認臨路情形。")
+
+    doc.add_heading("四、既有紋理錨點", level=1)
+    if context.anchors:
+        counts = Counter(a.kind for a in context.anchors)
+        for kind, n in counts.items():
+            doc.add_paragraph(f"{kind}：{n} 處", style="List Bullet")
+        doc.add_paragraph(
+            "以上錨點供 ticket 07 生成器錨定道路骨架與配置策略之硬約束依據；"
+            "既有社區為鄰近住宅區／商業區分區之代理指標，非人口普查資料。"
+        )
+    else:
+        doc.add_paragraph("查無既有紋理錨點（既有計畫道路／溝渠／既有社區）。")
+
+    doc.add_heading("五、坡度與口徑聲明", level=1)
+    if context.slope_pct is not None:
+        doc.add_paragraph(f"平均坡度：{context.slope_pct:.1f}%（來源：{context.slope_source}）")
+    else:
+        p2 = doc.add_paragraph()
+        r2 = p2.add_run("平均坡度：需人工確認——本次執行預設走平地分支。")
+        r2.bold = True
+    caveat1 = doc.add_paragraph()
+    caveat1.add_run(
+        "條文判定單位為坵塊圖平均坡度（坵塊法）；本產線為 DEM 網格坡度（Horn 演算法），"
+        "屬業界通用替代法，不等同坵塊法、不得取代實測地形測量。"
+    )
+    caveat2 = doc.add_paragraph()
+    caveat2.add_run(
+        "DEM 為 20 公尺網格且資料早於 2010，近年整地開挖不會反映，小尺度陡坡會被平滑掉。"
+    )
+
+    doc.add_heading("六、待人工確認清單", level=1)
+    if context.notes:
+        for n in context.notes:
+            doc.add_paragraph(n, style="List Bullet")
+    else:
+        doc.add_paragraph("無。")
+
+    for para in doc.paragraphs:
+        for run in para.runs:
+            run.font.size = run.font.size or Pt(11)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(path)
     return path

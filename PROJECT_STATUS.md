@@ -7,11 +7,81 @@
 
 ## 目前階段
 
-- 階段：**ticket 01「端到端骨架」已完成，Opus code-review 已執行，13 項發現全數處理完畢。**
-- 下一步：依模型分派**並行**開 **02（Opus）／04（Sonnet）／06（Opus）** 三條線。
+- 階段：**ticket 01「端到端骨架」已完成**；**ticket 04「真實基地輸入與對位」已完成**
+  （分支 `ticket-04`，尚未 merge 回 master，02／06 仍在其他 worktree 並行）。
+- 下一步：等 02（Opus）／06（Opus）完成後 merge，接續 05／07 等後續票。
   - ⚠ 開 08 之前須先解決下方「待使用者決定」的三十九但書問題。
 - grill-me 流程進度：grilling ✅ → to-spec ✅ → to-tickets ✅ → implement（01/12）✅ → code-review ✅ → 修正 ✅
-- 測試：**43 passed, 1 xfailed**（xfail 為刻意保留，見下）
+- 測試（ticket-04 分支）：**67 passed, 1 xfailed**（xfail 為刻意保留，見下；較 ticket01 的
+  43 passed 新增 24 個，其中 21 個在 `tests/test_site_and_context.py`）
+
+## ticket 04 交付內容（2026-08-30，分支 `ticket-04`）
+
+| 項目 | 狀態 |
+|---|---|
+| `read_site()` 接 SHP／GPKG（dissolve 多筆面、缺 CRS 硬錯、非面幾何濾除並警示、座標超出台灣本島範圍硬錯） | ✅ `src/landuse_plan/site.py` |
+| `build_context()`：都市計畫分區判定（先本機 2019 shp 判定縣市，再視縣市決定是否嘗試圖台） | ✅ `src/landuse_plan/context.py` |
+| 周邊分區資料源優先序（縣市圖台優先、本機 shp fallback 且標示版本與精度限制） | ✅ 見下節「圖台實測結果」 |
+| 既有紋理錨點（既有計畫道路端點、溝渠軸線、既有社區代理） | ✅ |
+| 坡度分級接 `slope_check.py`（QGIS Python subprocess，Horn 演算法） | ✅ 見下節，**已實跑成功** |
+| DEM／QGIS 不可得時的誠實降級（`slope_pct=None`＋「需人工確認、預設走平地分支」留痕） | ✅ |
+| 基地分析報告.docx（對位結果、周邊分區組成、聯外道路檢核含寬度概估、既有紋理錨點、坡度兩口徑逐字聲明、待人工確認清單） | ✅ `write_site_analysis()`，已接入 `pipeline.py` 的 `build_context` 階段 |
+| checkpoint 續跑不遺失 neighbor_zones／anchors（ticket 01 遺留的序列化缺口一併補上） | ✅ `_save_context`/`_load_context` |
+
+### 圖台實測結果（本次 session 有網路，五縣市全數實測成功）
+
+`urbanplan_fetch.py` 已驗證清單 `STABLE_ARCGIS_COUNTIES`（`context.py`）＝
+臺南市／高雄市／彰化縣／桃園市／臺北市。**五縣市本次皆以真實座標實跑 `build_context()`
+成功打通**（非僅 `--help`）：臺南 9.3s、高雄 8.9s、彰化 46.9s（已將 subprocess timeout
+由 45s 提高到 90s 留安全餘裕）、桃園 9.8s、臺北 10.1s。均取得 ZONE/ZONE_USE/BCR/FAR
+與周邊分區組成。**其餘縣市（含 urbanplan_fetch.py 內部已探勘的新北市／花蓮縣）本產線
+未列入自動嘗試清單**，一律走本機 fallback（未刻意排除，是保守起見——見 context.py 內
+`STABLE_ARCGIS_COUNTIES` 註解）。
+
+⚠ 網路可用與否會因環境而異；`build_context()` 對圖台呼叫失敗（逾時／連線錯誤／查無
+資料）一律靜默不了——會落回本機 fallback 並在 `notes` 留下原因字串，不會讓整條產線
+硬停，也不會假裝圖台成功。測試套件對此的因應：`test_臺南基地縣市圖台優先於本機`
+在偵測到本次圖台不可達時會 `pytest.skip()` 而非判定失敗，避免測試套件本身依賴外部
+服務的可用性；本機 fallback 路徑（南投縣，不在 `STABLE_ARCGIS_COUNTIES` 內）則是全程
+無網路、確定性的，是主要測試覆蓋。
+
+### slope_check.py：已用 QGIS Python 實跑成功（非僅 `--help`）
+
+`& "C:\Program Files\QGIS 3.40.12\bin\python-qgis-ltr.bat" slope_check.py --joined <site.shp>
+--out <dir> --no-verify` 本次 session 內對真實 20m DTM（NAS 路徑可掛載）實測跑通，
+輸出 `坡度分級.json`／`.csv`／`坡度_percent.tif`，`build_context()` 已能解析出平均坡度％。
+測試 `test_南投基地坡度呼叫誠實` 對「DEM／QGIS 不可用」與「量得到坡度」兩種情境都做了
+斷言（不預設本機環境一定有 NAS 掛載），確保換一台沒掛載 NAS 的機器跑測試不會誤判為失敗、
+也不會假裝量到坡度。
+
+### 新發現、已寫入程式碼與知識庫候選（結案回饋七問命中）
+
+1. **本機 fallback shp 判定縣市的字碼對照表是新建的**（`context.py` 的
+   `_NAME_CODE_COUNTY`：`全台都市計畫土地使用分區.shp` 的 `name_c` 首字碼 → 縣市，
+   25 個字碼全數以計畫名稱地名核對過）。這不是官方公告的對照表，是本票反推所得，
+   provenance 已寫在程式碼註解——**待評估是否登記進衍古 `_判準登記表`**（屬「判斷法」
+   而非「法定門檻」，暫未登記；若後續票需要沿用建議先覆核）。
+2. **縣市圖台的 PLAN_AREA 欄未必是計畫名稱**：臺南市圖台的 `PLAN_AREA` 實際映到
+   `SC_AREACOD`（行政區代碼），真實測回「南區」而非「臺南市主要計畫」——2026-08-30
+   以真實座標實測發現。已修正為「計畫名稱一律以本機 shp 的 `name` 欄為準，圖台只信任
+   其 ZONE/ZONE_USE/BCR/FAR」。**新工程教訓候選，建議回寫衍古知識庫**。
+3. **狹長多邊形寬度估算：「2×面積/周長」不是通用近似**。對長寬比不夠大的矩形
+   （如 40m×10m）該公式其實是調和平均數 `LW/(L+W)`，算出 8.0 而非 10.0，會系統性
+   低估寬度。已改用最小旋轉外接矩形（minimum rotated rectangle）取短邊，不受長寬比
+   影響。**新工程教訓候選，建議回寫衍古知識庫**（給後續任何要從多邊形反推寬度的票參考，
+   尤其 ticket 06/07 的道路寬度相關運算）。
+4. **縣市圖台 ZONE_USE 常只回簡稱**（臺南「住五-2」「住八」而非「住宅區」全名），
+   純字面 `in` 判斷會讓「既有社區」錨點在縣市圖台來源下系統性抓不到。已補一組簡稱樣式
+   偵測（`住/商` 開頭接數字或連字號）。
+
+### 明確沒做的（不在 ticket 04 範圍）
+
+- 地號清冊、DXF 輸入 adapter（ticket 05）。
+- 判準檢核（Gate/Score）完全未動——`build_context()` 只提供 Layer1/Layer2 之前的
+  對位資料，`neighbor_zones`／`anchors` 是描述性資訊，不是法定判準。
+- 生成器（06）、既有紋理硬約束的實際使用（07）——ticket 04 只**提供**錨點，
+  不使用它們去約束任何幾何生成。
+- 評分（08）。
 
 ## code-review 修正紀錄（2026-08-30）
 
