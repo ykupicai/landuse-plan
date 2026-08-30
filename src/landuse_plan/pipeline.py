@@ -62,6 +62,7 @@ def _save_context(out_dir: Path, ctx: Context) -> None:
             {
                 "plan_area": ctx.plan_area,
                 "plan_no": ctx.plan_no,
+                "plan_category": ctx.plan_category,  # 十二點 3／5 公頃門檻的分支依據
                 "zone_source": ctx.zone_source,
                 "slope_pct": ctx.slope_pct,
                 "slope_source": ctx.slope_source,
@@ -79,6 +80,9 @@ def _load_context(out_dir: Path) -> Context:
     return Context(
         plan_area=d["plan_area"],
         plan_no=d["plan_no"],
+        # .get()：舊 checkpoint 沒有這個鍵。缺鍵時為 None ＝ 未判定，十二點回
+        # 「未完成判定」——比沿用預設值誠實。
+        plan_category=d.get("plan_category"),
         zone_source=d["zone_source"],
         slope_pct=d["slope_pct"],
         slope_source=d["slope_source"],
@@ -217,6 +221,7 @@ def plan_case(
         法源查核日期=ruleset.法源查核日期,
         layer2_missing=ruleset.layer2_missing,
         layer2_plan_area=context.plan_area,
+        manual_items=ruleset.manual_items,
         banners=tuple(state.warnings),
     )
     state.done("report", {"comparison": str(xlsx)})

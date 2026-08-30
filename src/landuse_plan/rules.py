@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """判準載入：Layer 1（全國規範）＋ Layer 2（個別都市計畫加碼），兩層取嚴。
 
-★ ticket 01 只實作 Layer 1 的載入與單一 ratio 類型。Layer 2 的取嚴合併、缺檔警示
-  由 **ticket 03** 補；02 補齊 Layer 1 全部可計算條文與 width/geometry/intensity 類型。
-  這裡先把 RuleSet 的形狀立好，讓 02/03 只加資料與分支、不動介面。
+★ ticket 01 立好 RuleSet 的形狀；**ticket 02** 補齊 Layer 1 全部可計算條文
+  （ratio / width / geometry / intensity 四型共 11 條）與待人工確認清單。
+  Layer 2 的取嚴合併由 **ticket 03** 補——本檔的 `layer2_path` 參數維持現狀，
+  ticket 02 未動。
 """
 from __future__ import annotations
 
@@ -12,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .seams import ManualItem
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RULES_DIR = REPO_ROOT / "config" / "rules"
@@ -41,6 +44,19 @@ class Rule:
             return float(th["預設"]) if "預設" in th else None
         return float(th)
 
+    def applies_to(self, target_zone: str) -> bool:
+        """本條是否規範此種案件。
+
+        ★ 與「門檻未定義」不同：`適用分區` 未列的分區代表**條文本身不規範**
+          （三十點只規範變更為住宅社區），應回「不適用」；而 `門檻` 查無值代表
+          條文有規範但本產線尚未登錄門檻，應回「無法判定」。兩者混用會讓
+          工業區案永遠停在「未完成判定」，或讓未登錄門檻的案子被當成不必檢核。
+        """
+        zones = self.spec.get("適用分區")
+        if not zones:
+            return True
+        return target_zone in zones
+
 
 @dataclass(frozen=True)
 class RuleSet:
@@ -51,11 +67,20 @@ class RuleSet:
     layer2_plan_area: str | None = None
     layer2_missing: bool = False
     sources: tuple[str, ...] = field(default_factory=tuple)
+    # 不可計算條文。**刻意與 rules 分開**——進了 rules 就會出現在 Gate 逐項表，
+    # 等於宣稱檢核過了。理由見 seams.ManualItem。
+    manual_items: tuple[ManualItem, ...] = field(default_factory=tuple)
 
     def by_id(self, rule_id: str) -> Rule | None:
         for r in self.rules:
             if r.id == rule_id:
                 return r
+        return None
+
+    def by_manual_id(self, item_id: str) -> ManualItem | None:
+        for m in self.manual_items:
+            if m.id == item_id:
+                return m
         return None
 
 
@@ -80,6 +105,23 @@ def _parse_rules(doc: dict, 層級: str) -> list[Rule]:
     return out
 
 
+def _parse_manual_items(doc: dict) -> list[ManualItem]:
+    out: list[ManualItem] = []
+    for item in doc.get("待人工確認項目") or []:
+        out.append(
+            ManualItem(
+                id=item["id"],
+                名稱=item.get("名稱", item["id"]),
+                條號=item.get("條號", ""),
+                理由=item.get("理由", ""),
+                provenance=item.get("provenance", "未標註"),
+                級別=item.get("級別", "應辦"),
+                查證=item.get("查證", ""),
+            )
+        )
+    return out
+
+
 def load_ruleset(
     layer1_path: Path | None = None,
     layer2_path: Path | None = None,
@@ -98,6 +140,7 @@ def load_ruleset(
 
     doc1 = yaml.safe_load(l1.read_text(encoding="utf-8"))
     rules = _parse_rules(doc1, "layer1")
+    manual_items = _parse_manual_items(doc1)
     sources = [str(l1)]
 
     # ticket 03 會在此加入 Layer 2 載入與「同 id 取嚴」合併。
@@ -111,4 +154,5 @@ def load_ruleset(
         layer2_plan_area=plan_area,
         layer2_missing=layer2_missing,
         sources=tuple(sources),
+        manual_items=tuple(manual_items),
     )

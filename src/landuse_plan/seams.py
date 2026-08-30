@@ -8,8 +8,10 @@
 之前就已經化為值。
 
 這樣做的代價是多一層轉換；換到的是判準測試不依賴 33GB 圖資、不依賴線上圖台、
-不依賴 DEM，可以純資料驅動、跑得飛快、不會因為圖台掛掉而變紅。規範 62 點的邊界值
+不依賴 DEM，可以純資料驅動、跑得飛快、不會因為圖台掛掉而變紅。規範 52 點的邊界值
 測試全部落在這一層，那是本產線測試量最大的地方，不能讓它慢也不能讓它脆。
+（本規範全 5 章 **52** 點，依 71 層筆記 verified 2026-07-29；初版文件誤寫 62 點，
+ticket 02 更正——條文總數寫錯會讓接手者去找 10 個不存在的點次。）
 """
 from __future__ import annotations
 
@@ -44,6 +46,10 @@ class Context:
 
     plan_area: str | None = None  # 都市計畫區名
     plan_no: str | None = None  # 計畫案號
+    # 都市計畫「種類」：直轄市計畫／省轄市計畫／縣轄市計畫／鄉街計畫／鎮計畫／特定區計畫。
+    # 十二Ⅰ 的最小面積門檻（3 或 5 公頃）由它決定，與 plan_area（計畫區名）不同一件事。
+    # ticket 04 由計畫書名稱／圖台屬性判定；未判定時十二點回「未完成判定」。
+    plan_category: str | None = None
     zone_source: str = "未取得"  # "縣市圖台" / "本機shp(2019粗版)" / "未取得"
     neighbor_zones: tuple[dict, ...] = ()
     anchors: tuple[Anchor, ...] = ()
@@ -149,6 +155,27 @@ class LayoutMetrics:
     slope_pct: float | None = None  # 平均坡度；None ＝ 需人工確認
     target_zone: str = "住宅區"  # 變更為何種分區，決定部分門檻分支
 
+    # ── ticket 02 新增。**全部預設 None ＝ 未量測**，不是「條件不成立」。
+    #    這幾個值都不是從 Layout 幾何算得出來的（它們描述基地本身或計畫屬性），
+    #    由 ticket 04 的 build_context 與 ticket 06 的生成參數注入。
+
+    # 十二Ⅰ：最小面積門檻依「都市計畫種類」分 3 公頃／5 公頃兩支。
+    # ★ 不可預設任一支——預設 3 公頃會讓特定區計畫的案子在 3~5 公頃間被誤判通過。
+    plan_category: str | None = None  # 直轄市計畫／省轄市計畫／縣轄市計畫／鄉街計畫／鎮計畫／特定區計畫
+
+    # 十二Ⅱ：面積門檻的四款例外（及二之一之排除條款）。填入主張之款次描述。
+    # ★ 例外之「認定」屬都委會裁量，產線不得因申請人主張而自行判為通過；
+    #   有主張時本項回「未完成判定」並在 note 載明，交人工確認。
+    area_exemption: str | None = None
+
+    # 十三後段：「為既成道路或都市計畫道路分隔者，視同完整連接」。
+    # True ＝ 已確認屬該情形（視同完整連接）／False ＝ 已確認不屬／None ＝ 未判定。
+    connection_severed_by_road: bool | None = None
+
+    # 二十六但書：毗鄰外側全部為具隔離功能之海、湖、河等公共水域，或山林、公園等
+    # 永久性公共綠地空地，得免設隔離綠地或退縮建築。
+    setback_exempt: bool | None = None
+
 
 # ---------------------------------------------------------------- 判準與結果
 
@@ -165,6 +192,30 @@ class GateItem:
     threshold: float | None
     unit: str
     note: str = ""
+    # 本條是否適用於本案。False ＝ 條文本身不規範此種案件（例：三十點只規範
+    # 「變更為住宅社區」，變更為工業區時它不適用）。
+    # ★「不適用」與「無法判定」是兩件事：前者永遠不會有答案，後者是還沒量到。
+    #   若把不適用寫成無法判定，每一件工業區案都會永遠停在「未完成判定」。
+    適用: bool = True
+
+
+@dataclass(frozen=True)
+class ManualItem:
+    """待人工確認項目——**不可計算的條文**。
+
+    ★ 它刻意**不是** GateItem：GateItem 進 Gate 逐項表，會被讀成「檢核過了」。
+      程序要件（協議書、捐地、目的事業主管機關同意）與論述要求（都市設計、
+      防災計畫）沒有可比較的量值，把它們塞進 Gate 只能永遠回「無法判定」，
+      使用者會學會忽略那個顏色，真正未量測的可計算條文就跟著被忽略。
+    """
+
+    id: str
+    名稱: str
+    條號: str
+    理由: str  # 為什麼不可計算
+    provenance: str
+    級別: str = "應辦"
+    查證: str = ""
 
 
 @dataclass(frozen=True)
@@ -172,6 +223,11 @@ class GateResult:
     items: tuple[GateItem, ...]
     layer2_missing: bool = False
     layer2_plan_area: str | None = None
+    manual_items: tuple[ManualItem, ...] = ()
+
+    @property
+    def applicable(self) -> tuple[GateItem, ...]:
+        return tuple(i for i in self.items if i.適用)
 
     @property
     def status(self) -> Literal["通過", "不通過", "未完成判定"]:
@@ -181,10 +237,14 @@ class GateResult:
         初版的 `passed` property 用 `all(i.passed is not False)` 把「全項無法判定」
         判成通過，比較表首頁會印「通過」，而一個聯外道路只有 6 公尺的方案
         會因為該類型尚未實作而拿到綠燈。那正是本專案最高危害的錯誤型態。
+
+        ★ 不適用的條文不參與結論——否則工業區案會被三十點（住宅社區專屬）
+          永遠卡在「未完成判定」。
         """
-        if any(i.passed is False for i in self.items):
+        items = self.applicable
+        if any(i.passed is False for i in items):
             return "不通過"
-        if any(i.passed is None for i in self.items):
+        if any(i.passed is None for i in items):
             return "未完成判定"
         return "通過"
 
@@ -195,11 +255,11 @@ class GateResult:
         要判斷方案是否可進入評分／輸出，用 `status == "通過"`。
         保留本 property 是為了「已知違規」的快速過濾，不是為了當結論。
         """
-        return all(i.passed is not False for i in self.items)
+        return all(i.passed is not False for i in self.applicable)
 
     @property
     def undetermined(self) -> tuple[GateItem, ...]:
-        return tuple(i for i in self.items if i.passed is None)
+        return tuple(i for i in self.applicable if i.passed is None)
 
 
 @dataclass(frozen=True)
@@ -234,6 +294,7 @@ __all__ = [
     "LayoutMetrics",
     "GateItem",
     "GateResult",
+    "ManualItem",
     "Scores",
     "Evaluation",
     "Sequence",
