@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 執行輸出：可重跑，不入版控
+outputs/
+
+# 暫存
+*.tmp
+~$*
+.DS_Store

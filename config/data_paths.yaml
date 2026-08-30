@@ -1,0 +1,51 @@
+# 資料層路徑登錄表
+#
+# 鐵律：本產線**不複製任何圖資**。全部指向 `大量圖資轉換工具` 既有資料資產（約 33GB）
+# 與 NAS 上的全國 DEM。啟動時逐項檢查，任一失效即硬停並列出缺哪一項——
+# 不得靜默降級，因為靜默降級的結果是「數字照樣算出來，但算錯了」。
+#
+# 代價（已知並接受）：與 `大量圖資轉換工具` 路徑耦合，該專案搬家本產線會壞。
+# 以啟動硬檢查換取「壞掉時會立刻知道」。
+
+sibling_repo: C:\Users\user\Documents\Claude\Projects\大量圖資轉換工具
+
+interpreters:
+  # 產線主體。有 geopandas 1.1.2 / shapely 2.1.2 / ezdxf / openpyxl / python-docx。無 osgeo。
+  system: python
+  # 需 GDAL/PyQGIS 的步驟。Python 3.12.11 + GDAL 3.11.4。
+  # ⚠ 必須用 PowerShell 呼叫；Git Bash 會因路徑空白失敗（既有產線教訓）。
+  qgis: C:\Program Files\QGIS 3.40.12\bin\python-qgis-ltr.bat
+
+# 各腳本該用哪個直譯器（2026-08-30 實測，見 CLAUDE.md）
+script_interpreter:
+  urbanplan_fetch.py: system
+  slope_check.py: qgis
+  make_maps.py: qgis
+
+layers:
+  都市計畫分區:
+    path: 都市計畫\全台都市計畫土地使用分區.shp
+    relative_to: sibling_repo
+    required: true
+    note: 2019 舊版、粗版。截角與細長道路會判錯，僅作 fallback；優先走縣市圖台。
+  地籍圖資:
+    path: 地籍圖資
+    relative_to: sibling_repo
+    required: true
+  既有道路:
+    path: 2021 國道省道以外道路
+    relative_to: sibling_repo
+    required: true
+  農田水利灌排:
+    path: 2021全台農田水利灌排
+    relative_to: sibling_repo
+    required: true
+  段籍索引:
+    path: config\section_index.csv
+    relative_to: sibling_repo
+    required: true
+  全國DEM:
+    path: \\192.168.1.134\Public-TN\3. 圖資\gis圖資\dem地形資料\20公尺\全國DTM-20\twdtm20m_float.img
+    relative_to: absolute
+    required: false
+    note: 20m 網格、資料早於 2010。不可得時坡度標「需人工確認」並走平地分支。
