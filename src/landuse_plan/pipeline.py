@@ -18,7 +18,7 @@ from shapely import wkt as _wkt
 
 from .context import build_context
 from .evaluate import evaluate
-from .generate import generate
+from .generate import generate_with_report
 from .metrics import metrics_from_layout
 from .paths import DataPaths, load_data_paths
 from .report import write_comparison
@@ -178,9 +178,21 @@ def plan_case(
     if can_skip("generate"):
         layouts = _load_layouts(out_dir)
     else:
-        layouts = list(generate(site, context))
+        # ★ target_zone 必須傳進生成器：三十四點的公設下限依變更後分區而異
+        #   （住宅區 40%、工業區 30%）。不傳的話工業區案會照住宅區的 40% 生成，
+        #   多劃的一成公設不加分（spec），純粹是白白吃掉可建築土地。
+        layouts, gen_report = generate_with_report(site, context, {"target_zone": target_zone})
         _save_layouts(out_dir, layouts)
-        state.done("generate", {"count": len(layouts)})
+        state.done(
+            "generate",
+            {
+                "count": len(layouts),
+                "參數組合數": gen_report.combinations,
+                "淘汰統計": gen_report.rejections,
+            },
+        )
+        for n in gen_report.notes:
+            state.warn(n)
 
     # ── evaluate（純函數，重跑成本低，不做 artifact 快取）
     ruleset = load_ruleset(plan_area=context.plan_area)
