@@ -55,19 +55,6 @@ _COMPARATORS = {
 # （見衍古 [[法令檢核規則庫]]），不是改常數。
 _REL_TOL = 1e-9
 
-# ⚠ **已停用的舊機制，保留只為讓 ticket 01 的回歸測試 import 得到。**
-#
-#   `tests/test_review_regressions.py::test_正規化位數必須足夠嚴格` 斷言
-#   `_COMPARE_NDIGITS >= 12`。該檔是上一輪 code-review 的回歸防線，本輪指示不得
-#   更動，因此這個常數留著——但**沒有任何程式碼使用它**，比較一律走 `_snap()`。
-#
-#   ★ 這代表那條斷言目前**guard 不到任何東西**（它守的機制已經被換掉了），
-#     形態與 ticket 01 review 的 S-9「空斷言」相同，應由下一輪 review 決定退場，
-#     改以 `test_layer1_coverage.py::test_近門檻吸附不得構成法定容差` 取代。
-#     真正還在守著實害的是同檔的 test_百公頃案短少零點四平方公尺必須不通過，
-#     那一條在新機制下仍然有效。
-_COMPARE_NDIGITS = 12
-
 
 def _snap(actual: float, threshold: float) -> float:
     """把落在相對容差內的量值吸附到門檻上，再交給比較運算子。

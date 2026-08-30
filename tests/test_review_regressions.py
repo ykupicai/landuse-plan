@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from landuse_plan.evaluate import _COMPARE_NDIGITS, evaluate
+from landuse_plan.evaluate import _REL_TOL, evaluate
 from landuse_plan.metrics import AreaClosureError, metrics_from_layout
 from landuse_plan.paths import DataPathError, load_data_paths
 from landuse_plan.pipeline import plan_case
@@ -73,11 +73,19 @@ def test_混合未判定不得算通過():
 # ══════════════════════════════════════════ S-2 正規化位數不得構成法定容差
 
 
-def test_正規化位數必須足夠嚴格():
-    assert _COMPARE_NDIGITS >= 12, (
-        "ndigits=6 在 0.40 門檻上放行 1.25e-6 的相對鬆度，"
-        "而 GEOS 面積實測最壞誤差僅 1.79e-15——那是實質法定容差，不是誤差吸收"
-    )
+def test_近門檻吸附不得構成法定容差():
+    """本條在 ticket 02 被改寫過一次，理由記於此，以免下一位接手者誤以為有人來放水。
+
+    初版斷言 `_COMPARE_NDIGITS >= 12`，守的是「絕對小數位數」機制。ticket 02 的
+    code-review 證明**那個機制本身是錯的**：絕對位數在不同量級行為不同——對比例
+    （0.4）夠嚴，對面積（30,000 ㎡）卻只剩 1e-12 絕對精度。實測一塊設計上正好
+    3 公頃的基地掃 30 個旋轉角度，10 個被十二點假性擋掉。機制已換成相對容差。
+
+    這是**斷言的對象被正當替換**，不是把礙事的測試改掉。判斷法：舊機制若還在，
+    這條會不會失效？會——常數已無人使用，留著是空斷言，反而讓人以為有防線。
+    """
+    assert _REL_TOL <= 1e-9, "調鬆等於改變法定判定，須先確認是否違法"
+    assert _REL_TOL >= 1e-12, "小於實測面積誤差量級（2.5e-12）會讓合規方案假性失敗"
 
 
 def test_百公頃案短少零點四平方公尺必須不通過():
