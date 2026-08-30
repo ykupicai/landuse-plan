@@ -18,7 +18,7 @@ from shapely import wkt as _wkt
 
 from .context import build_context
 from .evaluate import evaluate
-from .generate import generate
+from .generate import generate_with_report
 from .metrics import metrics_from_layout
 from .paths import DataPaths, load_data_paths
 from .report import write_comparison, write_site_analysis
@@ -141,6 +141,10 @@ def plan_case(
     check_paths: bool = True,
     target_zone: str = "住宅區",
     substitute_land_area_m2: float = 0.0,
+    substitute_land_ratio: float | None = None,
+    building_coverage_pct: float | None = None,
+    floor_area_ratio_pct: float | None = None,
+    gen_params: dict | None = None,
     resume: bool = True,
 ) -> Path:
     """跑一次完整產線，回傳方案比較表的路徑。"""
@@ -151,6 +155,10 @@ def plan_case(
         source=source,
         target_zone=target_zone,
         substitute_land_area_m2=substitute_land_area_m2,
+        substitute_land_ratio=substitute_land_ratio,
+        building_coverage_pct=building_coverage_pct,
+        floor_area_ratio_pct=floor_area_ratio_pct,
+        gen_params=gen_params,
     )
     if state.fingerprint and state.fingerprint != fp:
         state.reset(f"輸入已變更（指紋 {state.fingerprint} → {fp}），捨棄舊 checkpoint 重跑")
@@ -194,9 +202,44 @@ def plan_case(
     if can_skip("generate"):
         layouts = _load_layouts(out_dir)
     else:
-        layouts = list(generate(site, context))
+        # ★ target_zone 必須傳進生成器：三十四點的公設下限依變更後分區而異
+        #   （住宅區 40%、工業區 30%）。不傳的話工業區案會照住宅區的 40% 生成，
+        #   多劃的一成公設不加分（spec），純粹是白白吃掉可建築土地。
+        gp = dict(gen_params or {})
+        gp["target_zone"] = target_zone
+        if substitute_land_ratio is not None:
+            gp["substitute_land_ratio"] = substitute_land_ratio
+        elif substitute_land_area_m2 > 0 and site.area_m2 > 0:
+            gp["substitute_land_ratio"] = substitute_land_area_m2 / site.area_m2
+        gp["building_coverage_pct"] = building_coverage_pct
+        gp["floor_area_ratio_pct"] = floor_area_ratio_pct
+        layouts, gen_report = generate_with_report(site, context, gp)
+        assumed = layouts[0].params["代用地比例_假設"] if layouts else None
+        if assumed and substitute_land_area_m2 <= 0:
+            state.warn(
+                f"生成時假設代用地佔申請變更總面積 {assumed:.1%}（三十四點「其中代用地"
+                f"≥5%」為 40% 之內的強制下限）。本次未輸入實際代用地面積，"
+                "範圍內公設僅瞄準 (40% − 代用地比例)；**代用地須實際取得並登載**，"
+                "否則三十四點與代用地比例兩項都會不通過。"
+            )
+        if building_coverage_pct is None or floor_area_ratio_pct is None:
+            state.warn(
+                "未提供建蔽率／容積率：這兩個值是計畫書「土地使用分區管制要點」的"
+                "規劃決定，非由配置幾何推算，須由案件層級輸入。"
+                "缺值會使三十九點「未完成判定」，進而使每個候選的 Gate 結論"
+                "都停在「未完成判定」。"
+            )
         _save_layouts(out_dir, layouts)
-        state.done("generate", {"count": len(layouts)})
+        state.done(
+            "generate",
+            {
+                "count": len(layouts),
+                "參數組合數": gen_report.combinations,
+                "淘汰統計": gen_report.rejections,
+            },
+        )
+        for n in gen_report.notes:
+            state.warn(n)
 
     # ── evaluate（純函數，重跑成本低，不做 artifact 快取）
     ruleset = load_ruleset(plan_area=context.plan_area)
@@ -207,12 +250,23 @@ def plan_case(
 
     rows = []
     for layout in layouts:
+        # ★ 建蔽率／容積率是**案件層級輸入**（計畫書「土地使用分區管制要點」的規劃
+        #   決定），不是從配置幾何推算的量。生成器只把它們原樣帶進 `Layout.params`，
+        #   由這裡接進 LayoutMetrics。
+        #   合併 ticket 06 時實測到的接線缺口：`metrics_from_layout` 的入口早就開好、
+        #   CLI 旗標也收得到值，但 pipeline 沒把它們傳下去——結果 `--building-coverage 50`
+        #   照樣讓三十九點回「未完成判定」，而 `GateResult.status` 只要一項未判定就
+        #   整體未判定，**每個候選的 Gate 結論都停在未完成判定，L3 的
+        #   「Gate 過濾 → 評分排序」鏈路整條走不完**。
+        p = layout.params
         metrics = metrics_from_layout(
             layout,
             site.area_m2,
             context,
             substitute_land_area_m2=substitute_land_area_m2,
             target_zone=target_zone,
+            building_coverage_pct=p.get("building_coverage_pct", building_coverage_pct),
+            floor_area_ratio_pct=p.get("floor_area_ratio_pct", floor_area_ratio_pct),
         )
         rows.append((layout, evaluate(metrics, ruleset)))
     state.done(
