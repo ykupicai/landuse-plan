@@ -39,7 +39,17 @@ def _item(ev, rule_id="public_facility_total_ratio"):
 def test_住宅區_剛好40趴_通過(ruleset):
     ev = evaluate(_metrics(4_000.0), ruleset)
     assert _item(ev).passed is True
-    assert ev.gate.passed
+    # ★ ticket 02 變更說明（**不是放寬，請勿再改回去**）：
+    #   原本這裡還有一行 `assert ev.gate.passed`（＝全表沒有任何明確違規）。
+    #   在 ticket 01 只有一條規則的 ruleset 下它成立；補齊全部可計算條文之後不再
+    #   成立——因為本 fixture 只設了公設面積，它同時違反三十六（公園綠地 0%）與
+    #   三十四後段（代用地 0%）。**那不是回歸，是這個配置真的不合規。**
+    #   gate 層級的斷言改由下方 test_全條文皆合規之配置_gate通過 承接，且更嚴格：
+    #   它要求 status 為「通過」，而不只是「沒有明確違規」。
+    #   這裡保留的是同一件事在條文層級的說法。
+    assert "public_facility_total_ratio" not in {
+        i.id for i in ev.gate.items if i.passed is False
+    }
 
 
 def test_住宅區_差一點_不通過(ruleset):
