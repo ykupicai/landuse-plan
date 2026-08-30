@@ -78,7 +78,18 @@ VALID_USES = frozenset(
         "綠地",
         "廣場",
         "兒童遊樂場",
+        # 公園用地兼作**地下**滯洪設施。依《都市計畫公共設施用地多目標使用辦法》
+        # §3③「地下作自來水、再生水、下水道系統相關設施或滯洪設施」不受附表限制，
+        # 地面仍為可用之公園，故計入三十六點分子。
+        # ⚠ 仍受附表跨表通用門檻拘束：開挖面積／公園面積 ≤50%、覆土深度 ≥2 公尺。
         "公園兼滯洪池",
+        # **地面式**滯洪池（獨立滯洪設施用地）。★ 不計入三十六點分子。
+        # 多目標使用辦法§3③ 的免附表限制只及於「**地下**」滯洪設施；地面式滯洪池
+        # 既不在公園之平面多目標使用附表項目內，其水面也不是可供公眾使用之公園、
+        # 綠地、廣場或兒童遊樂場。
+        # ticket 02 新增本類別，是為了讓「不計入」**表達得出來**：沒有這個類別，
+        # 生成器想標也只能標成公園兼滯洪池，8% 的滯洪水面會直接灌進三十六點的 10%。
+        "滯洪池",
         "停車場",
         "公用設備用地",
     }
@@ -139,10 +150,21 @@ class LayoutMetrics:
     # 未登記地「抵充」之部分。ticket 07 會刻意把道路錨定在既有溝渠軸線上，
     # 因此生成器會系統性產出壓在溝渠上的道路——這個減項不是遙遠的假設。
     # 量測方式由 ticket 06/07 補；None ＝ 未量測（≠ 無抵充）。
-    offset_public_land_m2: float | None = 0.0
+    # ★ 預設是 None 不是 0.0：0.0 的語意是「已量測，抵充為零」，而在 ticket 07
+    #   接上之前根本沒有人量過。預設 0.0 等於替使用者宣稱「本案沒有抵充地」，
+    #   那正是本檔其他欄位一致避免的靜默預設。
+    offset_public_land_m2: float | None = None
 
     park_green_plaza_playground_m2: float = 0.0  # 公園＋綠地＋廣場＋兒童遊樂場
+    # 其中屬「公園兼滯洪池」者。★ 已包含在上一欄之內，不是另一筆——單獨開欄是為了
+    # 讓三十六點的診斷印得出多目標使用辦法的附表條件（開挖 ≤50%、覆土 ≥2m），
+    # 以及讓「2% 真公園＋8% 滯洪」這種組成在報表上看得見。
+    park_detention_area_m2: float = 0.0
     commercial_area_m2: float = 0.0  # 社區性商業使用
+
+    # 二十、二十一：可建築用地面積（住宅區＋商業區＋工業區）。
+    # 平均坡度 ≥30% 時「以開放性公共設施使用為限，不得建築」，此值必須為 0。
+    buildable_area_m2: float | None = None
 
     access_road_width_m: float | None = None  # 聯外道路寬度
     connection_width_m: float | None = None  # 形狀連接部分最小寬度
@@ -172,9 +194,15 @@ class LayoutMetrics:
     # True ＝ 已確認屬該情形（視同完整連接）／False ＝ 已確認不屬／None ＝ 未判定。
     connection_severed_by_road: bool | None = None
 
-    # 二十六但書：毗鄰外側全部為具隔離功能之海、湖、河等公共水域，或山林、公園等
-    # 永久性公共綠地空地，得免設隔離綠地或退縮建築。
-    setback_exempt: bool | None = None
+    # 二十六：**須設置**隔離綠地或退縮建築之毗鄰邊界「數量」。
+    #
+    # ★ 刻意用計數而不是 bool。初版是 `setback_exempt: bool`，約定為「全部毗鄰邊界
+    #   皆屬但書豁免才為 True」——但那是一個只寫在註解裡的約定。ticket 04 若照
+    #   直覺實作成「任一側臨河即 True」，一個三面臨農業區、完全沒有退縮的方案
+    #   就會通過二十六點，而且不會有任何徵兆。
+    #   改成計數之後，語意由型別本身承擔：0 ＝ 全部邊界皆屬但書豁免（免設）；
+    #   >0 ＝ 有 N 段邊界須設置，`setback_m` 是這 N 段的最小值；None ＝ 尚未判定。
+    setback_required_boundary_count: int | None = None
 
 
 # ---------------------------------------------------------------- 判準與結果
@@ -197,6 +225,13 @@ class GateItem:
     # ★「不適用」與「無法判定」是兩件事：前者永遠不會有答案，後者是還沒量到。
     #   若把不適用寫成無法判定，每一件工業區案都會永遠停在「未完成判定」。
     適用: bool = True
+    # 判準檔的條文備註與查證，原樣帶到輸出。
+    # ★ 這兩欄不是裝飾。備註裡裝的是防誤讀警語——十四點「寬度過關不等於本點過關」、
+    #   三十四點代用地 5% 及於工業區屬逐字解讀、二十六點 setback_m 的取值語意。
+    #   若只到 evaluate 為止，規劃人員在 xlsx 上只看得到「三十四 代用地 0.04 ≥0.05
+    #   不通過」，看不出這是一個有爭議的解讀，也就無從在答詢時提出。
+    條文備註: str = ""
+    查證: str = ""
 
 
 @dataclass(frozen=True)
@@ -240,8 +275,16 @@ class GateResult:
 
         ★ 不適用的條文不參與結論——否則工業區案會被三十點（住宅社區專屬）
           永遠卡在「未完成判定」。
+
+        ★★ 空清單必須回「未完成判定」。這是 ticket 01 review 的 S-1 那個洞換一個
+           入口：`any()` 對空序列回 False，兩個 any 都不成立就掉到 return "通過"。
+           可達路徑真實存在——判準 YAML 的頂層鍵打錯字時，
+           `doc.get("檢核項目") or []` 不會報錯，只會回空清單，於是**每一個方案都
+           印「通過」**。沒有檢核過任何一條，不叫通過。
         """
         items = self.applicable
+        if not items:
+            return "未完成判定"
         if any(i.passed is False for i in items):
             return "不通過"
         if any(i.passed is None for i in items):
@@ -254,8 +297,14 @@ class GateResult:
 
         要判斷方案是否可進入評分／輸出，用 `status == "通過"`。
         保留本 property 是為了「已知違規」的快速過濾，不是為了當結論。
+
+        ★ 空清單回 False：`all()` 對空序列回 True，會讓「一條都沒檢核」被當成
+          「沒有已知違規」而放進下游快速過濾。同 status 的理由。
         """
-        return all(i.passed is not False for i in self.applicable)
+        items = self.applicable
+        if not items:
+            return False
+        return all(i.passed is not False for i in items)
 
     @property
     def undetermined(self) -> tuple[GateItem, ...]:

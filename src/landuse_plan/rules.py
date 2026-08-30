@@ -143,6 +143,17 @@ def load_ruleset(
     manual_items = _parse_manual_items(doc1)
     sources = [str(l1)]
 
+    # ★ 空清單硬錯（code-review S-2）。`doc.get("檢核項目") or []` 對打錯字的頂層鍵
+    #   不會報錯，只會回空清單，於是**每一個方案都印「通過」**——一條都沒檢核，
+    #   不叫通過。GateResult.status 已在下游擋一次；這裡是上游那一道，讓錯誤在載入
+    #   當下就爆，而且訊息直接指向鍵名，不必去猜為什麼全部方案都合格。
+    if not rules:
+        raise ValueError(
+            f"判準檔沒有任何檢核項目：{l1}。"
+            "請確認頂層鍵名為 `檢核項目`（不是 檢核清單／檢查項目／rules）。"
+            "空的判準集會讓每一個方案都被判成『通過』，因此這裡硬停。"
+        )
+
     # ticket 03 會在此加入 Layer 2 載入與「同 id 取嚴」合併。
     layer2_missing = layer2_path is None
 

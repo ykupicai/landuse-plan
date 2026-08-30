@@ -80,8 +80,25 @@ def write_comparison(
         ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=5)
 
     detail = wb.create_sheet("Gate 逐項")
+    # ★「條文備註」與「查證」兩欄是 code-review S-5 補的，不是裝飾。判準檔的備註裡
+    #   裝的正是防誤讀警語——十四點「寬度過關不等於本點過關」、三十四點代用地 5%
+    #   及於工業區屬逐字解讀、二十六點 setback_m 的取值語意。少了這兩欄，規劃人員
+    #   在表上只看得到「三十四 代用地 0.04 ≥0.05 不通過」，看不出這是一個有爭議的
+    #   解讀，答詢時也就提不出來。
     detail.append(
-        ["方案", "條號", "檢核項目", "類型", "實際值", "門檻", "結果", "來源", "備註"]
+        [
+            "方案",
+            "條號",
+            "檢核項目",
+            "類型",
+            "實際值",
+            "門檻",
+            "結果",
+            "來源",
+            "備註",
+            "條文備註",
+            "查證",
+        ]
     )
     for c in detail[1]:
         c.font = Font(bold=True)
@@ -106,6 +123,8 @@ def write_comparison(
                     result,
                     it.provenance,
                     it.note,
+                    it.條文備註,
+                    it.查證,
                 ]
             )
             fill = None if not it.適用 else {False: _FAIL_FILL, None: _UNDET_FILL}.get(it.passed)

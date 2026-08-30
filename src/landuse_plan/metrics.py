@@ -41,11 +41,18 @@ PUBLIC_FACILITY_USES = {
     "廣場",
     "兒童遊樂場",
     "公園兼滯洪池",
+    "滯洪池",  # 二十二之一點所要求之滯洪設施，屬公共設施用地；但不計入三十六點
     "停車場",
 }
 
 # 三十四點的第二個法定成分，與 PUBLIC_FACILITY_USES 互斥。
 UTILITY_FACILITY_USES = {"公用設備用地"}
+
+# 二十、二十一：可建築用地。平均坡度 ≥30% 時「不得建築」，此類面積必須為 0。
+BUILDABLE_USES = {"住宅區", "商業區", "工業區"}
+
+# 屬「公園兼滯洪池」者，單獨計數以供三十六點的診斷引用多目標使用辦法附表條件。
+PARK_DETENTION_USES = {"公園兼滯洪池"}
 
 # 何者計入三十六點的「公園、綠地、廣場、兒童遊樂場」。
 #
@@ -53,12 +60,34 @@ UTILITY_FACILITY_USES = {"公用設備用地"}
 #   公園、綠地、廣場、兒童遊樂場四種。把 40% 的分子拿來當 10% 的分子，結果是
 #   三十六點永遠通過——本條最容易抄錯的地方。
 #
-# ★ 「公園兼滯洪池」**全額計入**（ticket 02 定案，PROJECT_STATUS 原列待決）。
-#   依據：三十五點明定範圍內劃設之公設用地得依《都市計畫公共設施用地多目標使用
-#   辦法》作多目標使用（以非營業性公共使用為限），多目標使用不改變其用地類別——
-#   公園兼滯洪池的法定用地類別仍是公園用地，故全額計入三十六點分子。
-#   ⚠ 但二十二之一點的滯洪功能（100 年重現期）是另一回事，屬待人工確認
-#   （runoff_and_detention），不因本項計入而視為已檢核。
+# ★★ 滯洪設施計入與否（ticket 02 定案；**初版引錯法源，2026-08-30 code-review 更正**）
+#
+#   初版寫「依三十五點，多目標使用不改變用地類別，故公園兼滯洪池全額計入」。
+#   **那是錯的**：審議規範三十五點只講兩件事——範圍內公設用地依多目標使用辦法
+#   使用者「以非營業性之公共使用為限」、「應於計畫書敘明」。它沒有說用地類別
+#   不變，也沒有說計入哪一個比例。
+#
+#   正確依據是《都市計畫公共設施用地多目標使用辦法》（FL025400，109.12.23 修正）：
+#   - §3③：「**地下**作自來水、再生水、下水道系統相關設施或**滯洪設施**」
+#     不受附表限制。→ 公園用地兼作**地下**滯洪設施有明文依據，地面仍為公園，
+#     故「公園兼滯洪池」全額計入三十六點分子。
+#   - 但附表跨表通用門檻對公園、綠地全類另有硬條件：
+#     **開挖面積／公園（綠地）面積 ≤50%、覆土深度 ≥2 公尺**。
+#   - 平面（地面）多目標使用之公園，附表項目**不含滯洪設施**；且平面用地面積
+#     上限為公園 ≤15%（逾 5 公頃部分 ≤12%）並須保留 1/2 以上綠覆地。
+#     → **地面式滯洪池不計入**三十六點分子，另立「滯洪池」用地類別。
+#
+#   失敗情境（正是這條分界要擋的）：生成器產出 2% 真公園＋8% 滯洪水面，
+#   三十六點顯示 10% 通過，實際可供公眾使用的公園綠地只有 2%。
+#
+#   ⚠ 「開挖 ≤50%／覆土 ≥2m」本產線量不到（需地下結構設計），由 evaluate 在
+#     三十六點的 note 印出提醒，並列待人工確認（park_multi_purpose_conditions）。
+#   ⚠ 二十二之一點的滯洪功能（100 年重現期）是另一回事，屬待人工確認
+#     （runoff_and_detention），不因本項計入而視為已檢核。
+#
+# ★ **不含道路用地與停車場**：它們計入三十四點的 40%，但三十六點的 10% 逐字只列
+#   公園、綠地、廣場、兒童遊樂場四種。把 40% 的分子拿來當 10% 的分子，結果是
+#   三十六點永遠通過——本條最容易抄錯的地方。
 PARK_GREEN_USES = {"公園", "綠地", "廣場", "兒童遊樂場", "公園兼滯洪池"}
 
 
@@ -77,7 +106,7 @@ def metrics_from_layout(
     connection_width_m: float | None = None,
     connection_severed_by_road: bool | None = None,
     setback_m: float | None = None,
-    setback_exempt: bool | None = None,
+    setback_required_boundary_count: int | None = None,
     sidewalk_width_m: float | None = None,
     building_coverage_pct: float | None = None,
     floor_area_ratio_pct: float | None = None,
@@ -105,7 +134,12 @@ def metrics_from_layout(
         utility_facility_area_m2=area_of(UTILITY_FACILITY_USES),
         substitute_land_area_m2=substitute_land_area_m2,
         park_green_plaza_playground_m2=area_of(PARK_GREEN_USES),
+        park_detention_area_m2=area_of(PARK_DETENTION_USES),
         commercial_area_m2=area_of({"商業區"}),
+        # 二十、二十一：可建築用地面積。這一項**是**算得出來的（就是分區面積），
+        # 而條文的觸發條件（平均坡度）也已經在 metrics 裡——所以陡坡建築禁止
+        # 不屬於「不可計算」，它是 Gate。
+        buildable_area_m2=area_of(BUILDABLE_USES),
         slope_pct=context.slope_pct if context else None,
         target_zone=target_zone,
         # 都市計畫種類決定十二點的 3／5 公頃門檻，來自對位結果而非配置。
@@ -115,7 +149,7 @@ def metrics_from_layout(
         connection_width_m=connection_width_m,
         connection_severed_by_road=connection_severed_by_road,
         setback_m=setback_m,
-        setback_exempt=setback_exempt,
+        setback_required_boundary_count=setback_required_boundary_count,
         sidewalk_width_m=sidewalk_width_m,
         building_coverage_pct=building_coverage_pct,
         floor_area_ratio_pct=floor_area_ratio_pct,

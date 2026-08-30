@@ -44,9 +44,11 @@ def _m(**overrides) -> LayoutMetrics:
         connection_severed_by_road=False,
         access_road_width_m=12.0,
         setback_m=15.0,
-        setback_exempt=False,
+        setback_required_boundary_count=3,
         sidewalk_width_m=2.0,
         slope_pct=5.0,
+        buildable_area_m2=TOTAL * 0.55,
+        offset_public_land_m2=0.0,
         building_coverage_pct=45.0,
         floor_area_ratio_pct=180.0,
         target_zone="住宅區",
@@ -214,12 +216,12 @@ def test_二十六_退縮距離邊界(rs):
 
 def test_二十六_但書豁免成立時通過(rs):
     """毗鄰全為公共水域或永久性綠地空地者，得免設隔離綠地。"""
-    it = _check(rs, "buffer_setback_width", setback_m=0.0, setback_exempt=True)
+    it = _check(rs, "buffer_setback_width", setback_m=0.0, setback_required_boundary_count=0)
     assert it.passed is True
 
 
 def test_二十六_豁免未判定且距離不足時回無法判定(rs):
-    it = _check(rs, "buffer_setback_width", setback_m=0.0, setback_exempt=None)
+    it = _check(rs, "buffer_setback_width", setback_m=0.0, setback_required_boundary_count=None)
     assert it.passed is None
 
 
@@ -442,7 +444,8 @@ def test_不可計算條文不得出現在gate逐項(rs):
         "access_road_capacity",      # 十四後段：足夠容量
         "parking_provision",         # 三十八：停車位
         "runoff_and_detention",      # 二十二之一：逕流量與滯洪
-        "steep_slope_restriction",   # 二十、二十一：陡坡限制
+        "slope_grading_conditions",  # 二十一整地條件＋二十之原始地貌殘餘（禁建已改列 Gate）
+        "park_multi_purpose_conditions",  # 多目標使用辦法附表條件（開挖/覆土）
         "far_bonus_opportunity",     # 三十九但書：容積提高機會點
         "self_organized_rezoning_offset",  # 四十二之一：抵充地扣除
         "urban_design",              # 二十七：都市設計
