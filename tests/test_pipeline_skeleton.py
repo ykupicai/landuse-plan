@@ -38,9 +38,13 @@ def test_合成基地面積正確():
 
 
 def test_未支援的輸入必須明確拋錯():
-    """不假裝支援。ticket 04/05 才會接真實輸入。"""
+    """不假裝支援。SHP/GPKG 已由 ticket 04 接上（見 test_site_and_context.py）；
+    地號清冊 xlsx／DXF 是 ticket 05 的範圍，這裡仍應明確拋錯而非假裝支援。
+    """
     with pytest.raises(NotImplementedError):
-        read_site("some_site.shp")
+        read_site("some_roster.xlsx")
+    with pytest.raises(NotImplementedError):
+        read_site("some_drawing.dxf")
 
 
 # ---------------------------------------------------------------- 脈絡誠實性
