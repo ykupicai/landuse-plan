@@ -16,6 +16,7 @@ from docx.shared import Pt
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
+from .context import SLOPE_DEM_CAVEAT, SLOPE_METHOD_CAVEAT
 from .seams import Context, Evaluation, Layout, Site
 
 _WARN_FILL = PatternFill("solid", fgColor="FFF3CD")
@@ -149,10 +150,17 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     """基地分析報告.docx —— 對位結果、周邊分區組成、聯外道路檢核（含連接部分
     寬度）、既有紋理錨點、坡度與口徑聲明、待人工確認清單。
 
-    ★ 坡度段落**必須逐字**載明兩個口徑（見 `context.SLOPE_METHOD_CAVEAT` /
-    `SLOPE_DEM_CAVEAT`）：條文用坵塊法、本產線是 DEM 網格坡度的替代算法，
-    以及 DEM 為 20 公尺網格且早於 2010——不論坡度是否量得到都要寫，量不到時
-    改寫「需人工確認、預設走平地分支」，不得省略警語。
+    ★ 坡度段落**必須逐字**載明兩個口徑（`context.SLOPE_METHOD_CAVEAT` /
+    `SLOPE_DEM_CAVEAT`，本函式直接 import 沿用，不得另外硬寫一份重複字串——
+    兩份各自維護會在其中一邊修改時悄悄漂移而不自知，見 2026-08-31
+    code-review S19）：條文用坵塊法、本產線是 DEM 網格坡度的替代算法，以及
+    DEM 為 20 公尺網格且早於 2010——不論坡度是否量得到都要寫，量不到時改寫
+    「需人工確認、預設走平地分支」，不得省略警語。
+
+    ★ 每列分區組成／道路檢核都標示「資料來源」（2026-08-31 code-review 修正）：
+    道路資料一律來自本機都市計畫分區 shp，不依賴縣市圖台——臺南／臺北等縣市
+    圖台服務是逐宗地分區層，計畫道路不是宗地，對「道」類分區結構性零覆蓋；
+    若不標明來源，讀者會誤以為道路檢核也採用了圖台的現行版精度。
     """
     doc = Document()
     doc.add_heading("基地分析報告", level=0)
@@ -162,44 +170,75 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     p.add_run(f"基地來源：{site.source}\n")
     p.add_run(f"基地面積：{site.area_m2:,.2f} ㎡（座標系 {site.crs}）\n")
     p.add_run(f"都市計畫區：{context.plan_area or '未能判定，需人工確認'}\n")
-    p.add_run(f"計畫案號：{context.plan_no or '未能判定，需人工確認'}\n")
-    p.add_run(f"周邊分區資料來源：{context.zone_source}")
+    p.add_run("計畫案號：本產線不提供可靠來源，請人工查證（見六、待人工確認清單）\n")
+    p.add_run(f"分區判讀資料來源：{context.zone_source}　（道路資料另見「三、聯外道路檢核」，一律不依賴縣市圖台）")
     if context.zone_source.startswith("本機shp"):
-        r = p.add_run("　⚠ 本次採 2019 舊版、粗版本機圖資，截角與細長道路精度不足，"
-                       "涉及幾何門檻（如連接部分寬度≥30公尺）之判定請以縣市都發局正式圖資或"
-                       "實測覆核，不得逕行採信。")
+        r = p.add_run("　⚠ 分區組成本次採 2019 舊版、粗版本機圖資，精度不足，"
+                       "涉及幾何門檻之判定請以縣市都發局正式圖資或實測覆核，不得逕行採信。")
         r.bold = True
 
+    # 用「資料來源」欄位（"（道路，不依賴縣市圖台..." 是 `_LOCAL_ROAD_SOURCE` 的
+    # 固定文字片段）分辨道路列，不用「有沒有寬度估計」——道路可能距基地較遠、
+    # 未達緊鄰門檻而沒有寬度估計，但仍是道路列，不該被漏進一般分區組成表。
+    def _is_road_row(z: dict) -> bool:
+        return "道路" in str(z.get("資料來源", ""))
+
     doc.add_heading("二、周邊都市計畫分區組成與距離", level=1)
-    if context.neighbor_zones:
-        table = doc.add_table(rows=1, cols=4)
+    general_rows = [z for z in context.neighbor_zones if not _is_road_row(z)]
+    if general_rows:
+        table = doc.add_table(rows=1, cols=5)
         table.style = "Light Grid Accent 1"
         hdr = table.rows[0].cells
-        for i, h in enumerate(["分區", "筆數", "總面積(㎡)", "最近距離(公尺)"]):
+        for i, h in enumerate(["分區", "筆數", "總面積(㎡)", "最近距離(公尺)", "資料來源"]):
             hdr[i].text = h
-        for z in context.neighbor_zones:
+        for z in general_rows:
             row = table.add_row().cells
             row[0].text = str(z.get("分區", ""))
             row[1].text = str(z.get("筆數", ""))
             row[2].text = f"{z.get('面積_m2', 0):,.1f}"
             row[3].text = f"{z.get('最近距離_m', 0):,.1f}"
+            row[4].text = str(z.get("資料來源", ""))
     else:
         doc.add_paragraph("查無周邊都市計畫分區資料。")
 
     doc.add_heading("三、聯外道路檢核（含連接部分寬度）", level=1)
-    road_zones = [z for z in context.neighbor_zones if "臨接寬度概估_m" in z]
-    if road_zones:
-        for z in road_zones:
-            doc.add_paragraph(
-                f"「{z['分區']}」與基地相鄰（距離 {z['最近距離_m']:.1f} 公尺），"
-                f"緊鄰段落寬度概估約 {z['臨接寬度概估_m']:.1f} 公尺。",
-                style="List Bullet",
-            )
+    road_rows = [z for z in context.neighbor_zones if _is_road_row(z)]
+    road_source = road_rows[0].get("資料來源", "本機都市計畫分區shp") if road_rows else "本機都市計畫分區shp"
+    p3 = doc.add_paragraph()
+    r3 = p3.add_run(
+        f"道路資料來源：{road_source}。"
+        "（縣市圖台服務為逐宗地分區層，計畫道路不是宗地，實測對「道」類分區為零覆蓋，"
+        "故道路資料一律不依賴縣市圖台）"
+    )
+    r3.italic = True
+    if road_rows:
+        for z in road_rows:
+            if "臨接寬度概估_m" in z:
+                doc.add_paragraph(
+                    f"「{z['分區']}」與基地相鄰（距離 {z['最近距離_m']:.1f} 公尺），"
+                    f"緊鄰段落寬度概估約 {z['臨接寬度概估_m']:.1f} 公尺。",
+                    style="List Bullet",
+                )
+            elif "寬度需人工量測" in z:
+                doc.add_paragraph(
+                    f"「{z['分區']}」與基地相鄰（距離 {z['最近距離_m']:.1f} 公尺），"
+                    "緊鄰段落幾何複雜（轉角／長寬比不足），寬度需人工量測，不提供估計數字。",
+                    style="List Bullet",
+                )
+            else:
+                doc.add_paragraph(
+                    f"「{z['分區']}」距基地 {z['最近距離_m']:.1f} 公尺（未達緊鄰門檻，"
+                    "不提供寬度估計）。",
+                    style="List Bullet",
+                )
         note = doc.add_paragraph()
         r = note.add_run(
-            "⚠ 寬度為「2×局部面積/局部周長」粗估（對狹長矩形近似成立），僅供初步檢核，"
-            "不得作為審議規範十三點「連接部分最小寬度」等法定門檻的精確依據；"
-            "精確寬度須以圖台正式圖資或實測地形圖為準。"
+            "⚠ 寬度為緊鄰段落的最小旋轉外接矩形短邊，僅在該段落近似單一凸矩形、"
+            "長寬比夠大時才提供數字；轉角地形（L 形交岔口）或長寬比不足一律回報"
+            "「需人工量測」而非給一個可能失真的數字（曾實測轉角地形用舊估計法高估"
+            "達 13.5 倍）。僅供初步檢核，不得作為審議規範十三點「連接部分最小寬度」"
+            "或個案加碼「連接計畫道路寬度」等法定門檻的精確依據；精確寬度須以圖台"
+            "正式圖資或實測地形圖為準。"
         )
         note.italic = True
     else:
@@ -224,15 +263,12 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
         p2 = doc.add_paragraph()
         r2 = p2.add_run("平均坡度：需人工確認——本次執行預設走平地分支。")
         r2.bold = True
+    # ★ 直接沿用 context.py 的常數，不在這裡另寫一份重複字串（S19：兩份各自
+    #   維護會在其中一邊修改時悄悄漂移，而測試若各自對兩份逐字斷言就測不出來）。
     caveat1 = doc.add_paragraph()
-    caveat1.add_run(
-        "條文判定單位為坵塊圖平均坡度（坵塊法）；本產線為 DEM 網格坡度（Horn 演算法），"
-        "屬業界通用替代法，不等同坵塊法、不得取代實測地形測量。"
-    )
+    caveat1.add_run(SLOPE_METHOD_CAVEAT + "。")
     caveat2 = doc.add_paragraph()
-    caveat2.add_run(
-        "DEM 為 20 公尺網格且資料早於 2010，近年整地開挖不會反映，小尺度陡坡會被平滑掉。"
-    )
+    caveat2.add_run(SLOPE_DEM_CAVEAT + "。")
 
     doc.add_heading("六、待人工確認清單", level=1)
     if context.notes:
