@@ -1177,3 +1177,185 @@ def test_pipeline端到端_判讀落進run_state與判讀圖(tmp_path, real_path
     assert float(seen[("十三", "形狀連接部分最小寬度")][0]) == pytest.approx(137.2, abs=1.0)
     assert seen[("十四", "聯外道路寬度")][1] == "通過"
     assert float(seen[("十四", "聯外道路寬度")][0]) == pytest.approx(40.0, abs=0.3)
+
+
+# ==================================================================== 十三、OSM 案件快取（可複現性）
+#
+# 為什麼補這一節：Overpass 是**不穩定的外部服務**（實測主端點 504、鏡像以 HTTP 200
+# 回 0 筆）。沒有快取時，同一個案子重跑兩次可能一次有山海圳綠道、一次沒有——
+# 而「沒有」是降級不是事實，於是產線的產出不可複現，答詢時無法回答「你這張判讀圖
+# 是依據什麼畫的」。快取本身也會製造新的無聲錯誤（拿到別的基地的路網），
+# 故 bbox 鍵那條測試是本節最重要的一條。
+
+_CACHE_BBOX = (23.0, 120.0, 23.01, 120.01)
+_CACHE_BBOX2 = (24.0, 121.0, 24.01, 121.01)
+
+
+def _way(highway="cycleway", name="山海圳綠道"):
+    return {"type": "way", "tags": {"highway": highway, "name": name},
+            "geometry": [{"lat": 23.0, "lon": 120.0}, {"lat": 23.001, "lon": 120.001}]}
+
+
+def _counting_fetcher(payload, calls):
+    def _f(bbox):
+        calls.append(bbox)
+        return payload, [f"假端點：取得 {len(payload['elements'])} 條 highway"]
+    return _f
+
+
+def test_快取命中不再打網路且資料一致(tmp_path):
+    """反轉：把 `cached_overpass` 的讀快取分支拿掉，`len(calls) == 1` 會紅（變 2）。"""
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    calls: list = []
+    fetch = cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))
+
+    p1, _ = fetch(_CACHE_BBOX)
+    assert cache.exists(), "取得成功必須寫快取，否則下次重跑又要賭 Overpass"
+
+    # 換一個全新的 fetcher 物件也要命中——快取在磁碟上，不在記憶體
+    fetch2 = cached_overpass(cache, _counting_fetcher({"elements": []}, calls))
+    p2, attempts = fetch2(_CACHE_BBOX)
+
+    assert len(calls) == 1, "第二次必須走快取，不得再打 Overpass"
+    assert p2 == p1
+    assert p2["elements"][0]["tags"]["name"] == "山海圳綠道"
+
+
+def test_不同基地不得共用快取(tmp_path):
+    """★★ 本節最重要的一條：bbox 不同必須 cache miss。
+
+    快取鍵若比送給 Overpass 的 query 粗（或根本不比對），B 案就會讀到 A 案的路網，
+    而**判讀會照常產出、判讀圖照常畫、沒有任何錯誤訊息**——這正是本產線
+    最怕的那種錯（見 CLAUDE.md 陷阱 5、6 的同類）。
+
+    反轉：把 `_fetch` 裡 `cached.get("bbox_key") == key` 的比對改成無條件命中，
+    本測試會紅（第二個基地會拿到第一個基地的綠道）。
+    """
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    calls: list = []
+    cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))(_CACHE_BBOX)
+
+    payload_b = {"elements": [_way(highway="residential", name="乙案的路")]}
+    p2, _ = cached_overpass(cache, _counting_fetcher(payload_b, calls))(_CACHE_BBOX2)
+
+    assert len(calls) == 2, "換基地必須重新取得"
+    assert p2["elements"][0]["tags"]["name"] == "乙案的路", "不得回傳另一個基地的路網"
+
+
+def test_取得失敗不得寫快取(tmp_path):
+    """反轉：把 `if payload is not None:` 的守衛拿掉，本測試會紅。
+
+    一次網路不通就把「查無綠道」凍結成永久事實，比不快取更糟——後續每次重跑
+    都會沿用那個空結果，而且看起來像成功。
+    """
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    payload, attempts = cached_overpass(cache, lambda _b: (None, ["主端點：HTTP 504"]))(_CACHE_BBOX)
+
+    assert payload is None
+    assert not cache.exists(), "取得失敗不得寫快取"
+    assert "504" in "；".join(attempts), "失敗原因仍須留痕"
+
+
+def test_refresh取得失敗時回退用舊快取並留痕(tmp_path):
+    """反轉：把 `_fetch` 末段的回退分支拿掉，第一段斷言會紅（會拿到 None）；
+    把回退的 attempts 訊息拿掉，第三段會紅。
+
+    這條守的情境是 `--osm-refresh` 撞上網路不通：**強制重取失敗不該把已經有的
+    資料弄丟**。舊資料優於沒有資料，但看報告的人必須知道這是回退——OSM 是活的圖資。
+    （不帶 refresh 時根本不會走到這裡：有快取就直接命中、不打網路。）
+    """
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    calls: list = []
+    cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))(_CACHE_BBOX)
+
+    payload, attempts = cached_overpass(
+        cache, lambda _b: (None, ["主端點：HTTP 504"]), refresh=True
+    )(_CACHE_BBOX)
+    assert payload is not None and len(payload["elements"]) == 1, "有同 bbox 舊快取時應回退使用"
+    joined = "；".join(attempts)
+    assert "504" in joined, "本次的失敗原因不得被回退吃掉"
+    assert "回退" in joined, "回退必須留痕，不得看起來像成功取得"
+    assert json.loads(cache.read_text(encoding="utf-8"))["payload"]["elements"], (
+        "回退不得順手把快取清空——失敗的取得不寫快取"
+    )
+
+
+def test_快取命中須進osm_status讓報告看得到來源與時間(tmp_path):
+    """反轉：把命中時 attempts 裡的「自快取」或取得時間拿掉，本測試會紅。
+
+    `read_osm` 的 status 直接進報告與 run_state。快取可能過時，所以
+    「這張判讀圖用的是哪一天取的 OSM」必須在報告上看得到，不能只在磁碟上。
+    """
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    calls: list = []
+    fetch = cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))
+
+    # ★ 用 read_osm 自己算的 bbox 暖機（它由 site_geom 推，不是我們指定的）——
+    #   跑兩次才是真實的「同案件重跑」情境。
+    site = box(180000, 2558000, 180100, 2558100)
+    _, _, status1 = read_osm(site, fetcher=fetch)
+    ways, notes, status = read_osm(site, fetcher=fetch)
+
+    assert len(calls) == 1, "同案件第二次重跑不得再打 Overpass"
+    assert "自快取" not in status1, "第一次是真的取得，不得謊稱來自快取"
+    assert "自快取" in status
+    assert re.search(r"\d{4}-\d{2}-\d{2}", status), "須含原始取得時間（日期），快取可能過時"
+    assert len(ways) == 1 and ways[0].name == "山海圳綠道", "重跑的判讀內容必須一致"
+
+
+def test_osm_refresh強制重取並覆寫快取(tmp_path):
+    """反轉：讓 `refresh` 參數不生效（永遠先讀快取），本測試會紅。"""
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    calls: list = []
+    cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))(_CACHE_BBOX)
+
+    new = {"elements": [_way(highway="cycleway", name="改名後的綠道")]}
+    p, _ = cached_overpass(cache, _counting_fetcher(new, calls), refresh=True)(_CACHE_BBOX)
+    assert len(calls) == 2, "--osm-refresh 必須真的重打 Overpass"
+    assert p["elements"][0]["tags"]["name"] == "改名後的綠道"
+
+    # 覆寫後，不帶 refresh 的下一次應命中新值
+    p2, _ = cached_overpass(cache, _counting_fetcher({"elements": []}, calls))(_CACHE_BBOX)
+    assert p2["elements"][0]["tags"]["name"] == "改名後的綠道"
+    assert len(calls) == 2
+
+
+def test_快取檔壞掉不得擋住判讀(tmp_path):
+    """反轉：把 `_read_cache` 的 try/except 拿掉，本測試會紅（拋 JSONDecodeError）。
+
+    快取是加速與可複現機制，不是資料來源。它壞掉的正確行為是當作沒有快取，
+    而不是讓整個判讀失敗。
+    """
+    from landuse_plan.reading import cached_overpass
+
+    cache = tmp_path / "osm_overpass.json"
+    cache.write_text("{這不是 JSON", encoding="utf-8")
+    calls: list = []
+    p, _ = cached_overpass(cache, _counting_fetcher({"elements": [_way()]}, calls))(_CACHE_BBOX)
+    assert p is not None and len(calls) == 1
+    assert json.loads(cache.read_text(encoding="utf-8"))["bbox_key"], "壞快取應被有效內容取代"
+
+
+def test_快取鍵與送出的query同格式(tmp_path, monkeypatch):
+    """反轉：把 `_bbox_key` 的格式改粗（例如 `.2f`），本測試會紅。
+
+    這條守的是「鍵不得比 query 粗」的**機制**而非某個字面值：兩個相距 0.5 公尺的
+    基地（第 6 位小數之差）送出的是不同 query，就不該共用快取。
+    """
+    from landuse_plan.reading import _bbox_key
+
+    a = (23.000001, 120.000001, 23.01, 120.01)
+    b = (23.000002, 120.000001, 23.01, 120.01)
+    assert _bbox_key(a) != _bbox_key(b), "鍵的精度不得低於送給 Overpass 的 query"

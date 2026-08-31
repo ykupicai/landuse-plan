@@ -165,6 +165,10 @@ def plan_case(
     # 設 False 僅供離線測試，且 read_surroundings 會在 notes 與 run_state 留痕，
     # 不是安靜跳過。
     use_osm: bool = True,
+    # OSM 回應按案件快取於 `artifacts/osm_overpass.json`：Overpass 是不穩定的外部
+    # 服務，不快取則同一案件重跑可能一次有綠道、一次沒有（而「沒有」是降級不是
+    # 事實）。`osm_refresh=True` 強制重取；取得失敗會回退用舊快取並留痕。
+    osm_refresh: bool = False,
     resume: bool = True,
 ) -> Path:
     """跑一次完整產線，回傳方案比較表的路徑。"""
@@ -218,7 +222,13 @@ def plan_case(
         # ★ 為什麼在這裡呼叫、而不是在 build_context() 裡面：判讀要打 Overpass
         #   （OSM），而 ticket 04 的對位測試必須維持離線、確定性、不看網路臉色。
         #   判讀本身的離線測試以注入 fetcher 的方式做（見 reading.read_osm）。
-        reading = read_surroundings(site, paths, use_osm=use_osm)
+        reading = read_surroundings(
+            site,
+            paths,
+            use_osm=use_osm,
+            osm_cache=_art(out_dir, "osm_overpass.json"),
+            osm_refresh=osm_refresh,
+        )
         context = dataclasses.replace(context, reading=reading)
         for n in reading.notes:
             state.warn(n)

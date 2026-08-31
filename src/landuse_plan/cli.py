@@ -118,6 +118,14 @@ def main(argv: list[str] | None = None) -> int:
         "停用會寫進 notes 與 run_state，不是安靜跳過",
     )
     ap.add_argument(
+        "--osm-refresh",
+        action="store_true",
+        help="強制重新向 Overpass 取得 OSM，覆寫案件快取"
+        "（`artifacts/osm_overpass.json`）。預設會用快取，讓同一案件重跑可複現"
+        "——Overpass 不穩，不快取則兩次跑可能一次有綠道、一次沒有。"
+        "本次取得失敗時會回退用舊快取並在 osm_status 留痕",
+    )
+    ap.add_argument(
         "--skip-path-check",
         action="store_true",
         help="略過資料層路徑硬檢查（僅供合成基地測試；正式執行不得使用）",
@@ -162,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
             connection_severed_by_road=args.connection_severed,
             gen_params=gen_params or None,
             use_osm=args.use_osm,
+            osm_refresh=args.osm_refresh,
         )
     except DataPathError as e:
         print(f"[硬停] {e}", file=sys.stderr)

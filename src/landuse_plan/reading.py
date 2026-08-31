@@ -41,6 +41,7 @@ import math
 import statistics
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import geopandas as gpd
@@ -751,6 +752,96 @@ def fetch_overpass(bbox_wgs84: tuple[float, float, float, float]) -> tuple[dict 
     return None, attempts
 
 
+_OSM_CACHE_SCHEMA = "osm-overpass-cache/v1"
+
+
+def _bbox_key(bbox_wgs84: tuple[float, float, float, float]) -> str:
+    """快取鍵＝送給 Overpass 的那串座標本身（同 6 位小數）。
+
+    ★ 必須與 `fetch_overpass` 的 query 用**同一個格式**：鍵若比 query 粗，
+      兩個不同基地會撞同一鍵，於是 B 案讀到 A 案的 OSM——**判讀會照常產出、
+      沒有任何錯誤訊息**，正是本產線最怕的那種錯。
+    """
+    lat0, lon0, lat1, lon1 = bbox_wgs84
+    return f"{lat0:.6f},{lon0:.6f},{lat1:.6f},{lon1:.6f}"
+
+
+def cached_overpass(cache_path, fetcher=fetch_overpass, *, refresh: bool = False):
+    """把 Overpass 回應按案件快取，包成一個 fetcher 回傳。
+
+    為什麼要有這層：Overpass 是**不穩定的外部服務**（實測主端點 504、鏡像以
+    HTTP 200 回 0 筆）。沒有快取時，同一個案子重跑兩次可能一次有山海圳綠道、
+    一次沒有——而「沒有」是降級不是事實，於是**產線的產出不可複現**，
+    審議答詢時無法回答「你這張判讀圖是依據什麼畫的」。
+
+    紀律三條，每一條都是為了避免無聲錯誤：
+
+    1. **只快取成功的回應。** 取得失敗不寫快取——否則一次網路不通會把
+       「查無綠道」凍結成永久事實。
+    2. **鍵為 bbox 本身**（見 `_bbox_key`）：基地換了就是 cache miss，
+       不會安靜地拿別的基地的路網來用。
+    3. **命中一律留痕**：回傳的 attempts 末項寫明「自快取」與**原始取得時間**，
+       它會成為 `SiteReading.osm_status` 進報告與 run_state。快取可能過時
+       （OSM 是活的圖資），所以看報告的人必須看得到這是幾號取的。
+
+    `refresh=True` 強制重新取得（取得成功才覆寫快取；失敗時**回退用舊快取**，
+    因為舊資料仍優於「沒有資料」，但留痕會說明是回退）。
+    """
+    cache_path = Path(cache_path)
+
+    def _read_cache() -> dict | None:
+        try:
+            d = json.loads(cache_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — 快取壞掉就當沒有，不讓它擋住判讀
+            return None
+        if not isinstance(d, dict) or d.get("schema") != _OSM_CACHE_SCHEMA:
+            return None
+        return d
+
+    def _fetch(bbox_wgs84: tuple[float, float, float, float]):
+        key = _bbox_key(bbox_wgs84)
+        cached = _read_cache()
+        hit = cached if cached is not None and cached.get("bbox_key") == key else None
+
+        if hit is not None and not refresh:
+            payload = hit.get("payload")
+            n = len(((payload or {}).get("elements")) or ())
+            return payload, [
+                f"自快取（{cache_path.name}，原始取得時間 {hit.get('fetched_at', '未記錄')}）"
+                f"：{n} 條 highway"
+            ]
+
+        payload, attempts = fetcher(bbox_wgs84)
+        if payload is not None:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "schema": _OSM_CACHE_SCHEMA,
+                        "bbox_key": key,
+                        "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+                        "endpoint": attempts[-1] if attempts else "",
+                        "payload": payload,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            return payload, attempts
+
+        if hit is not None:
+            # 取得失敗但手上有同 bbox 的舊快取：用它，並且說清楚是回退。
+            old = hit.get("payload")
+            n = len(((old or {}).get("elements")) or ())
+            return old, list(attempts) + [
+                f"⚠ 本次取得失敗，**回退**用快取（{cache_path.name}，"
+                f"原始取得時間 {hit.get('fetched_at', '未記錄')}）：{n} 條 highway"
+            ]
+        return None, attempts
+
+    return _fetch
+
+
 def read_osm(
     site_geom: BaseGeometry,
     *,
@@ -863,11 +954,17 @@ def read_surroundings(
     *,
     use_osm: bool = True,
     osm_fetcher=fetch_overpass,
+    # ticket 04b 後補：Overpass 回應的案件快取路徑。給值即啟用（見 `cached_overpass`），
+    # 目的是讓同一案件重跑可複現——Overpass 不穩，兩次跑出不同判讀圖無法答詢。
+    osm_cache=None,
+    osm_refresh: bool = False,
 ) -> SiteReading:
     """基地周邊條件判讀主入口 — 產出**決定性事實**。
 
     `paths=None` 時回一個全空判讀（誠實空值，不臆測），沿用 ticket 01 立下的紀律。
     """
+    if osm_cache is not None:
+        osm_fetcher = cached_overpass(osm_cache, osm_fetcher, refresh=osm_refresh)
     site_geom = site.geom
     if site_geom is None or site_geom.is_empty:
         raise ReadingError("基地幾何為空，無法判讀。")

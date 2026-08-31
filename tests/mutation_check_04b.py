@@ -198,6 +198,41 @@ CASES = [
      '        all_empty = bool(attempts) and all("回 0 條" in a for a in attempts)',
      "        all_empty = False", T),
 
+    # ── 04b 後補：OSM 案件快取（可複現性）。全 8 條 2026-09-01 實跑，皆紅。
+    #    快取本身會製造一種新的無聲錯誤——拿到別的基地的路網——M2 就是守它的。
+    ("不讀快取（永遠 miss）", SRC / "reading.py",
+     'hit = cached if cached is not None and cached.get("bbox_key") == key else None',
+     "hit = None", T + "test_快取命中不再打網路且資料一致"),
+    ("不比對 bbox（永遠命中）★最危險的無聲錯誤", SRC / "reading.py",
+     'hit = cached if cached is not None and cached.get("bbox_key") == key else None',
+     "hit = cached", T + "test_不同基地不得共用快取"),
+    ("取得失敗也寫快取", SRC / "reading.py",
+     "        payload, attempts = fetcher(bbox_wgs84)\n        if payload is not None:",
+     "        payload, attempts = fetcher(bbox_wgs84)\n        if True:",
+     T + "test_取得失敗不得寫快取"),
+    ("移除 refresh 失敗時的回退分支", SRC / "reading.py",
+     "        if hit is not None:\n            # 取得失敗但手上有同 bbox 的舊快取",
+     "        if False:\n            # 取得失敗但手上有同 bbox 的舊快取",
+     T + "test_refresh取得失敗時回退用舊快取並留痕"),
+    ("命中不留痕（不寫「自快取」與取得時間）", SRC / "reading.py",
+     'f"自快取（{cache_path.name}，原始取得時間 {hit.get(\'fetched_at\', \'未記錄\')}）"\n'
+     '                f"：{n} 條 highway"',
+     'f"取得 {n} 條 highway"',
+     T + "test_快取命中須進osm_status讓報告看得到來源與時間"),
+    ("忽略 refresh 參數", SRC / "reading.py",
+     "if hit is not None and not refresh:", "if hit is not None:",
+     T + "test_osm_refresh強制重取並覆寫快取"),
+    ("移除壞快取的 try/except", SRC / "reading.py",
+     "        try:\n            d = json.loads(cache_path.read_text(encoding=\"utf-8\"))\n"
+     "        except Exception:  # noqa: BLE001 — 快取壞掉就當沒有，不讓它擋住判讀\n"
+     "            return None",
+     "        d = json.loads(cache_path.read_text(encoding=\"utf-8\"))",
+     T + "test_快取檔壞掉不得擋住判讀"),
+    ("快取鍵精度變粗（低於送出的 query）", SRC / "reading.py",
+     'return f"{lat0:.6f},{lon0:.6f},{lat1:.6f},{lon1:.6f}"',
+     'return f"{lat0:.2f},{lon0:.2f},{lat1:.2f},{lon1:.2f}"',
+     T + "test_快取鍵與送出的query同格式"),
+
 ]
 
 
