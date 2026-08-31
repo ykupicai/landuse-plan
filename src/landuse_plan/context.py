@@ -194,7 +194,13 @@ def _looks_residential_or_commercial(zone: str) -> bool:
 #   「道路」二字連續出現，「行人專用道」同理；「高速公路用地」不含「道路」
 #   但含「公路」，仍要收）②再排除含「鐵路」者（鐵路用地即使兼供道路使用，
 #   其主要性質是鐵路用地，不應被當作聯外道路的寬度依據）。
-_ROAD_INCLUDE_HINTS = ("道路", "公路")
+#
+# ★ ticket 04b 補「國道／省道／縣道／市道／鄉道」五詞。依據：衍古
+#   `cadastral-map-pipeline` SKILL 記載的既有缺口——原關鍵字表只認含「道路」
+#   「公路」的名稱，**單「道」字結尾的「國道／省道」接不到**，實測造成基地東側
+#   緊鄰省道、距離 0 m 卻算出「不臨路」。加這五詞不會誤收既有測試守著的反例
+#   （「人行步道用地」「行人專用道」「鐵路用地兼供道路使用」皆仍為 False）。
+_ROAD_INCLUDE_HINTS = ("道路", "公路", "國道", "省道", "縣道", "市道", "鄉道")
 _ROAD_EXCLUDE_HINTS = ("鐵路",)
 
 
@@ -215,7 +221,41 @@ _COMMUNITY_SEARCH_RADIUS_M = 500.0  # 與 spec 公設效益服務圈半徑一致
 # 內部資料夾結構的耦合（PROJECT_STATUS.md 已知風險 5 的同一類），該專案改資料夾
 # 結構這裡就要跟著改。
 _ROAD_SUB_SHPS = ("道路/市區道路(路街).shp", "道路/市區道路(巷弄).shp")
-_CHANNEL_SUB_SHP = "農田/排水渠道.shp"
+
+# ★ ticket 04b：灌溉渠道與排水渠道**分開**（法規意義不同，見 `seams.Channel`）。
+#   初版只讀排水渠道，且把它標成「溝渠」。
+_CHANNEL_SUB_SHPS = (
+    ("灌溉渠道", "農田/灌溉渠道.shp"),
+    ("排水渠道", "農田/排水渠道.shp"),
+)
+
+# 渠道名稱欄位優先序，以及**禁用**欄位。
+#
+# ★★ `stn_cns` 是農田水利會「工作站」名稱。初版拿它當渠道名，導致善化案 31 個
+#    錨點全叫「善化站」。這個常數存在的目的就是讓那個錯誤有名字、可被測試守住。
+_CHANNEL_NAME_FIELDS = ("sys_cns",)
+_CHANNEL_CLASS_FIELDS = ("sys_cls", "sys_type")
+FORBIDDEN_CHANNEL_NAME_FIELDS = ("stn_cns", "stn", "mng_cns", "ia_cns", "grp_cns", "rot_cns")
+UNNAMED_ANCHOR = "無名"
+
+
+def _first_field(row, fields: tuple[str, ...]) -> str:
+    for f in fields:
+        v = str(row.get(f) or "").strip()
+        if v and v.lower() != "nan":
+            return v
+    return ""
+
+
+def _channel_name(row, *, with_class: bool = False) -> str:
+    """渠道名稱：只取 `sys_cns`，無值時標「無名」。**絕不**回退到 `stn_cns`。"""
+    name = _first_field(row, _CHANNEL_NAME_FIELDS)
+    if not name:
+        return UNNAMED_ANCHOR
+    if with_class:
+        cls = _first_field(row, _CHANNEL_CLASS_FIELDS)
+        return f"{name}（{cls}）" if cls else name
+    return name
 
 # 局部寬度粗估的緩衝帶寬度（公尺）。
 #
@@ -584,30 +624,74 @@ def _road_anchors(site: Site, paths: DataPaths) -> tuple[list[Anchor], str | Non
 
 
 def _channel_anchors(site: Site, paths: DataPaths) -> tuple[list[Anchor], str | None]:
-    """溝渠軸線——取『農田水利灌排』圖層內、基地緩衝範圍內的排水渠道中心線。"""
+    """渠道軸線——『農田水利灌排』圖層內、基地緩衝範圍內的**灌溉渠道與排水渠道**。
+
+    ★★ ticket 04b 修兩個 ticket 04 的缺陷：
+
+    1. **名稱不得取 `stn_cns`。** 那是農田水利會的「工作站」名稱，不是渠道名稱。
+       初版取它，善化一帶所有渠道的工作站都是「善化站」，於是 31 個錨點**全叫
+       「善化站」**——欄位有值、程式不報錯、報告印得出來，而識別資訊為零。
+       正確欄位是 `sys_cns`（系統名稱，如「善化支線」「南幹線放水路_(善化)」）。
+       無可用識別時標「無名」，不得留空字串（空字串在報表上看起來像沒有這個欄位）。
+    2. **灌溉渠道與排水渠道分開。** 初版只讀排水渠道、且 kind 一律標「溝渠」。
+       兩者法規意義完全不同：灌溉渠道依判讀規則不得作為開發區排水之受納水體
+       （二十二點另要求原有水路功能應儘量維持），排水渠道才是候選。混為一類，
+       等於把法規判斷的前提消滅掉。
+    """
     try:
         base = paths.layer("農田水利灌排")
     except DataPathError as e:
         return [], f"農田水利灌排圖層不可用：{e}"
 
-    shp = base / _CHANNEL_SUB_SHP
-    if not shp.exists():
-        return [], f"排水渠道子圖層不存在：{shp}"
-
     bbox = _bbox_with_margin(site.geom, _ANCHOR_SEARCH_RADIUS_M)
-    try:
-        g = gpd.read_file(shp, bbox=bbox)
-    except Exception as e:  # noqa: BLE001
-        return [], f"排水渠道讀檔失敗：{type(e).__name__}: {e}"
-
     out: list[Anchor] = []
-    for _, row in g.iterrows():
-        geom = row.geometry
-        if geom is None or geom.is_empty or geom.distance(site.geom) > _ANCHOR_SEARCH_RADIUS_M:
+    problems: list[str] = []
+    for kind, rel in _CHANNEL_SUB_SHPS:
+        shp = base / rel
+        if not shp.exists():
+            problems.append(f"{kind}子圖層不存在：{shp}")
             continue
-        name = str(row.get("stn_cns") or row.get("sys_cls") or "").strip()
-        out.append(Anchor(kind="溝渠", geom=geom, name=name))
-    return out, None
+        try:
+            g = gpd.read_file(shp, bbox=bbox)
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"{kind}讀檔失敗：{type(e).__name__}: {e}")
+            continue
+        for _, row in g.iterrows():
+            geom = row.geometry
+            if geom is None or geom.is_empty or geom.distance(site.geom) > _ANCHOR_SEARCH_RADIUS_M:
+                continue
+            out.append(Anchor(kind=kind, geom=geom, name=_channel_name(row, with_class=True)))
+    return out, ("；".join(problems) if problems else None)
+
+
+def _planned_road_anchors(
+    gdf: gpd.GeoDataFrame | None, site: Site, *, zone_fields: tuple[str, ...]
+) -> list[Anchor]:
+    """**計畫道路**錨點——都市計畫分區的道路用地多邊形，裁切至基地周邊。
+
+    ★★ ticket 04b 補的缺口：ticket 04 的 31 個錨點裡**道路 0 個**。原因是
+       `_road_anchors()` 只讀 `2021 國道省道以外道路` 的「市區道路（路街／巷弄）」
+       子圖層，而該圖層在善化一帶為 **0 筆**——基地明明臨台1線。計畫道路的來源
+       是都市計畫分區的道路用地多邊形，不是那個現況道路中心線圖層。
+       而它「dissolve 成一筆 738,396 ㎡」不是放棄的理由：裁到基地周邊即可用。
+    """
+    if gdf is None or gdf.empty:
+        return []
+    clip = site.geom.buffer(_ANCHOR_SEARCH_RADIUS_M)
+    out: list[Anchor] = []
+    for _, row in gdf.iterrows():
+        geom = row.geometry
+        if geom is None or geom.is_empty:
+            continue
+        zone = _zone_value(row, *zone_fields)
+        if not _looks_like_road(zone):
+            continue
+        piece = geom.intersection(clip)
+        if piece.is_empty:
+            continue
+        name = _zone_value(row, _LOCAL_NAME_FIELD) or zone or "無名"
+        out.append(Anchor(kind="計畫道路", geom=piece, name=f"{zone}（{name}）"))
+    return out
 
 
 # ---------------------------------------------------------------- 坡度
@@ -839,8 +923,23 @@ def build_context(site: Site, paths: DataPaths | None = None, *, use_county_api:
         anchors.extend(channel_anchors)
         if channel_note:
             notes.append(channel_note)
-        elif not channel_anchors:
-            notes.append(f"基地 {_ANCHOR_SEARCH_RADIUS_M:.0f} 公尺範圍內查無溝渠資料可供錨定")
+        if not channel_anchors:
+            notes.append(
+                f"基地 {_ANCHOR_SEARCH_RADIUS_M:.0f} 公尺範圍內查無渠道資料可供錨定"
+                "（灌溉渠道與排水渠道皆無）"
+            )
+
+        # ★ ticket 04b：計畫道路必須成為錨點。ticket 04 的 31 個錨點裡道路 0 個，
+        #   而基地明明臨台1線——`_road_anchors` 讀的現況道路中心線圖層在善化一帶
+        #   為 0 筆。道路是路網骨架的起點，不是生成後才加的約束。
+        road_polys = _planned_road_anchors(local_gdf, site, zone_fields=(_LOCAL_ZONE_FIELD, "zone_s"))
+        anchors.extend(road_polys)
+        if not road_polys:
+            notes.append(
+                f"⚠ 基地 {_ANCHOR_SEARCH_RADIUS_M:.0f} 公尺範圍內查無**計畫道路用地**"
+                "分區可供錨定（本機都市計畫分區 shp）——無計畫道路者本案型依"
+                "審議規範十四點無法成立，請人工覆核圖資"
+            )
 
         if zone_gdf is not None:
             comm = _community_anchors(zone_gdf, site, zone_fields=zone_fields, name_field=name_field)
