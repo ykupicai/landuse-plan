@@ -19,7 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="土地使用計畫產線")
-    ap.add_argument("--source", required=True, help="基地來源；ticket 01 僅支援 synthetic:<邊長>")
+    ap.add_argument("--source", required=True, help="基地來源：synthetic:<邊長>、.shp／.gpkg（可用 `路徑::圖層名` 指定圖層）")
     ap.add_argument("--case", required=True, help="案名，決定輸出資料夾")
     ap.add_argument("--out", default=None, help="輸出目錄（預設 outputs/<案名>）")
     ap.add_argument("--target-zone", default="住宅區", choices=["住宅區", "工業區"])
@@ -108,6 +108,16 @@ def main(argv: list[str] | None = None) -> int:
         "視同完整連接（不受連接部分 ≥30 公尺拘束）",
     )
     ap.add_argument(
+        "--no-osm",
+        dest="use_osm",
+        action="store_false",
+        default=True,
+        help="停用 OSM（Overpass）查詢。★ 停用等於放棄現況街道名稱／層級與綠道"
+        "（藍綠帶串聯對象）的判讀；本機「市區道路（路街／巷弄）」圖層在部分地區"
+        "為 0 筆（善化一帶實測即是），**不可**據以判定「無既有街道」。"
+        "停用會寫進 notes 與 run_state，不是安靜跳過",
+    )
+    ap.add_argument(
         "--skip-path-check",
         action="store_true",
         help="略過資料層路徑硬檢查（僅供合成基地測試；正式執行不得使用）",
@@ -151,6 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             setback_required_boundary_count=args.setback_required_boundaries,
             connection_severed_by_road=args.connection_severed,
             gen_params=gen_params or None,
+            use_osm=args.use_osm,
         )
     except DataPathError as e:
         print(f"[硬停] {e}", file=sys.stderr)

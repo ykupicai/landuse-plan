@@ -33,16 +33,160 @@ class Site:
 
 @dataclass(frozen=True)
 class Anchor:
-    """基地外的既有紋理錨點。道路骨架必須接上它們（ticket 07 的硬約束）。"""
+    """基地外的既有紋理錨點。道路骨架必須接上它們（ticket 06R／07 的硬約束）。
 
-    kind: Literal["既有計畫道路", "溝渠", "既有社區"]
+    ★ ticket 04b 把「溝渠」拆成「灌溉渠道」與「排水渠道」兩種 kind，並保留舊值
+      以相容既有 checkpoint。兩者法規意義完全不同（見 `Channel` 的說明），
+      併為一類等於把法規判斷的前提消滅掉。
+    ★ ticket 04b 另補「計畫道路」kind：初版 31 個錨點裡道路 0 個——`_road_anchors`
+      只讀 `2021 國道省道以外道路`，該圖層在善化一帶為 0 筆，而基地明明臨台1線。
+      都市計畫分區的道路用地多邊形才是計畫道路的來源。
+    """
+
+    kind: Literal["既有計畫道路", "計畫道路", "溝渠", "灌溉渠道", "排水渠道", "既有社區"]
     geom: Any
     name: str = ""
 
 
+# ---------------------------------------------------------------- 判讀（ticket 04b）
+#
+# 這一組型別回答的不是「周邊有什麼」（那是 Context 的 neighbor_zones／anchors），
+# 而是**「這些東西決定了什麼」**：出入口只能開在哪幾段、各多寬、排水往哪、
+# 哪一側是隔離綠帶義務側、既有街道從哪裡接進來、藍綠帶在哪。
+#
+# 量測實作在 `reading.py`，規則權威在 `config/rules/基地判讀規則.yaml`。
+# 型別放在本檔的理由與 Context 相同：它是跨接縫傳遞的資料，而本檔不得 import
+# geopandas／shapely（判準測試要能在沒有圖資的環境跑）。幾何一律以 `Any` 承接。
+
+
+@dataclass(frozen=True)
+class Frontage:
+    """一段基地邊界，以及它對到什麼。
+
+    ★ `compass`／`bearing_deg` 由**幾何位置**（該段中點群重心相對基地重心）判定，
+      **不是**外法向的算術平均——後者在不規則邊界上會落在扇形外（實測踩過：
+      善化案西側的路段被算成「外法向 159°（南南東）」）。見 `reading._compass_of_points`。
+
+    ★ `road_width_m` 是全段取樣的**中位數**，`road_width_min_m`／`road_width_max_m`
+      是同一批取樣的極值。三個都留著，是因為「量得出一個數字」不等於那個數字可交付
+      ——射線取基地邊界法向，於角隅處會沿道路軸拉長（衍古工程教訓：8 m 鄉道曾量出
+      22.48 m）。離散時 `road_width_dispersed=True`，該值降為初判。
+    """
+
+    kind: str  # 計畫道路／既有社區／農業區／工業區／公共綠地／公共水域／其他分區／未對到圖資
+    zone: str
+    length_m: float
+    perimeter_share: float  # 佔邊界周長比例（0~1）
+    compass: str  # 八方位
+    bearing_deg: float  # 羅盤方位角（正北 0、順時針）
+    mid: tuple[float, float]
+    segment_count: int
+    road_width_m: float | None = None
+    road_width_min_m: float | None = None
+    road_width_max_m: float | None = None
+    road_width_dispersed: bool = False
+
+
+@dataclass(frozen=True)
+class StreetEnd:
+    """既有街道端頭——計畫道路距基地 3~60 m 的局部極小點，是道路系統延伸接入的候選。
+
+    二十七點要求道路系統應串聯既有社區；善化案大會意見另明列「道路系統串聯既有社區」。
+    """
+
+    distance_m: float
+    bearing_deg: float
+    compass: str
+    at: tuple[float, float]
+    source: str
+
+
+@dataclass(frozen=True)
+class OsmWay:
+    """OSM `highway=*`。**僅用於取得現況街道名稱與層級、綠道位置，不作法定判定依據。**
+
+    本機「市區道路（路街／巷弄）」圖層在部分地區為 0 筆（善化一帶實測即是），
+    不可據以判定「無既有街道」——這是接 OSM 的直接理由。
+    """
+
+    name: str  # 無名稱者為「無名」，不得留空
+    highway: str  # primary / secondary / tertiary / residential / service / cycleway / track…
+    ref: str  # 路線編號（台1線 ref=1、鄉道南130 ref=南130）
+    distance_m: float
+    bearing_deg: float
+    compass: str
+    geom: Any  # LineString，EPSG:3826
+
+
+@dataclass(frozen=True)
+class Channel:
+    """渠道。★ `kind` 只有「灌溉渠道」與「排水渠道」兩種，**不得併為「溝渠」**。
+
+    法規意義完全不同：灌溉渠道之機能為供灌，依判讀規則不得作為開發區排水之受納
+    水體（二十二點另要求原有水路功能應儘量維持）；排水渠道才是受納水體的候選。
+    初版把兩者混為一類，等於把法規判斷的前提消滅掉。
+
+    ★ `name` 取自圖層的 `sys_cns`（系統名稱），**禁用 `stn_cns`**——那是農田水利會
+      「工作站」名，初版取它導致善化案 31 個錨點全叫「善化站」，識別資訊為零。
+      無可用識別時為「無名」。
+    """
+
+    kind: Literal["灌溉渠道", "排水渠道"]
+    name: str
+    channel_class: str  # 幹線／支線／分線／小給／中排／小排（sys_cls）
+    distance_m: float
+    bearing_deg: float
+    compass: str
+    geom: Any
+
+
+@dataclass(frozen=True)
+class SiteReading:
+    """基地周邊條件判讀的**決定性事實**。ticket 06R 的生成起點。
+
+    ★ 缺什麼寫進 `notes`／`degradations`，不給假預設：方位不預設、路寬不預設 0、
+      排水出口側無臨路段時為 None。任何 fallback 都要留痕。
+    """
+
+    site_area_m2: float
+    boundary_length_m: float
+    frontages: tuple[Frontage, ...] = ()
+    access_frontages: tuple[Frontage, ...] = ()  # 臨計畫道路段（唯一可設主要出入口者）
+    primary_access: Frontage | None = None  # 其中最長者
+    access_road_width_m: float | None = None  # 十四點量值（劃設寬度，見 ROAD_WIDTH_CAVEAT）
+    connection_width_m: float | None = None  # 十三點量值
+    connection_width_basis: str = ""
+    street_ends: tuple[StreetEnd, ...] = ()
+    channels: tuple[Channel, ...] = ()
+    osm_ways: tuple[OsmWay, ...] = ()
+    greenways: tuple[OsmWay, ...] = ()  # highway=cycleway，藍綠帶串聯對象
+    osm_status: str = "未查詢"
+    # 排水出口側。★ 依 `基地判讀規則.yaml` `drainage_outlet`（**使用者專業判斷**級）
+    #   ＝臨計畫道路側，**不是**鄰排水渠道側。不得依圖資改寫。
+    drainage_outlet_compass: str | None = None
+    drainage_outlet_basis: str = ""
+    greenbelt_frontages: tuple[Frontage, ...] = ()  # 二十六點義務側（毗鄰農業區）
+    greenbelt_exempt_frontages: tuple[Frontage, ...] = ()  # 但書候選，須人工認定
+    greenbelt_length_m: float = 0.0
+    greenbelt_area_m2: float = 0.0
+    greenbelt_share_of_site: float | None = None
+    road_local: Any = None  # 裁切至基地周邊的計畫道路多邊形（判讀圖與 06R 用）
+    zone_polys: tuple[dict, ...] = ()  # [{"zone": str, "geom": shapely}]，判讀圖用
+    notes: tuple[str, ...] = ()
+    degradations: tuple[str, ...] = ()  # 降級紀錄：本次少做了什麼（不得靜默）
+
+
 @dataclass(frozen=True)
 class Context:
-    """對位結果。由 build_context() 產生，ticket 04 補齊。"""
+    """對位結果。由 build_context() 產生，ticket 04 補齊。
+
+    ★ `reading`（ticket 04b）是**對位之上的解讀層**。它由 `pipeline` 在
+      build_context 階段呼叫 `reading.read_surroundings()` 後以
+      `dataclasses.replace` 掛上，而**不在** `build_context()` 內部呼叫——
+      判讀要打 Overpass（OSM），而 ticket 04 的對位測試必須維持離線確定性。
+      直接呼叫 `build_context()` 者拿到的 `reading` 為 None，代表「未判讀」，
+      不是「周邊查無條件」。
+    """
 
     plan_area: str | None = None  # 都市計畫區名
     plan_no: str | None = None  # 計畫案號
@@ -56,6 +200,7 @@ class Context:
     slope_pct: float | None = None  # None ＝ 需人工確認
     slope_source: str = "未取得"
     notes: tuple[str, ...] = ()  # 待人工確認事項
+    reading: SiteReading | None = None  # ticket 04b 判讀；None ＝ 未判讀（≠ 查無條件）
 
 
 # ---------------------------------------------------------------- 配置
@@ -337,6 +482,11 @@ class Evaluation:
 __all__ = [
     "Site",
     "Anchor",
+    "Frontage",
+    "StreetEnd",
+    "OsmWay",
+    "Channel",
+    "SiteReading",
     "Context",
     "Parcel",
     "Layout",

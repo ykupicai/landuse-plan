@@ -22,6 +22,8 @@ from .evaluate import evaluate
 from .generate import generate_with_report
 from .metrics import metrics_from_layout
 from .paths import DataPaths, load_data_paths
+from .readmap import write_reading_map
+from .reading import read_surroundings, reading_from_dict, reading_to_dict, write_reading_json
 from .report import write_comparison, write_site_analysis
 from .rules import load_ruleset
 from .runstate import RunState
@@ -72,6 +74,10 @@ def _save_context(out_dir: Path, ctx: Context) -> None:
                 "slope_pct": ctx.slope_pct,
                 "slope_source": ctx.slope_source,
                 "notes": list(ctx.notes),
+                # ★ ticket 04b：判讀必須進 checkpoint。少存它，續跑時 06R 會拿到
+                #   「周邊查無條件」的假結果——與 neighbor_zones／anchors 同一種
+                #   靜默歸零。含幾何（reading_from_dict 可完整還原）。
+                "reading": reading_to_dict(ctx.reading) if ctx.reading is not None else None,
             },
             ensure_ascii=False,
         ),
@@ -81,6 +87,7 @@ def _save_context(out_dir: Path, ctx: Context) -> None:
 
 def _load_context(out_dir: Path) -> Context:
     d = json.loads(_art(out_dir, "context.json").read_text(encoding="utf-8"))
+    raw_reading = d.get("reading")
     return Context(
         plan_area=d["plan_area"],
         plan_no=d["plan_no"],
@@ -96,6 +103,7 @@ def _load_context(out_dir: Path) -> Context:
         slope_pct=d["slope_pct"],
         slope_source=d["slope_source"],
         notes=tuple(d["notes"]),
+        reading=reading_from_dict(raw_reading) if raw_reading else None,
     )
 
 
@@ -153,6 +161,10 @@ def plan_case(
     setback_required_boundary_count: int | None = None,
     connection_severed_by_road: bool | None = None,
     gen_params: dict | None = None,
+    # ticket 04b：是否查 OSM（現況街道名稱／層級、綠道）。正式執行請維持 True；
+    # 設 False 僅供離線測試，且 read_surroundings 會在 notes 與 run_state 留痕，
+    # 不是安靜跳過。
+    use_osm: bool = True,
     resume: bool = True,
 ) -> Path:
     """跑一次完整產線，回傳方案比較表的路徑。"""
@@ -200,13 +212,39 @@ def plan_case(
         context = _load_context(out_dir)
     else:
         context = build_context(site, paths)
+
+        # ── ticket 04b：基地周邊條件判讀（對位之上的解讀層）
+        #
+        # ★ 為什麼在這裡呼叫、而不是在 build_context() 裡面：判讀要打 Overpass
+        #   （OSM），而 ticket 04 的對位測試必須維持離線、確定性、不看網路臉色。
+        #   判讀本身的離線測試以注入 fetcher 的方式做（見 reading.read_osm）。
+        reading = read_surroundings(site, paths, use_osm=use_osm)
+        context = dataclasses.replace(context, reading=reading)
+        for n in reading.notes:
+            state.warn(n)
+        for dg in reading.degradations:
+            state.warn(f"⚠ 判讀降級：{dg}（本次判讀少做了這一項，不得視為「周邊查無」）")
+
         for n in context.notes:
             state.warn(n)
         _save_context(out_dir, context)
+        reading_json = write_reading_json(_art(out_dir, "reading.json"), reading)
+        reading_map = write_reading_map(
+            out_dir / "基地周邊條件判讀.svg", reading, site.geom,
+            title=f"{case}　基地周邊條件判讀",
+        )
         site_analysis = write_site_analysis(out_dir / "基地分析報告.docx", site, context)
         state.done(
             "build_context",
-            {"zone_source": context.zone_source, "site_analysis": str(site_analysis)},
+            {
+                "zone_source": context.zone_source,
+                "site_analysis": str(site_analysis),
+                "判讀圖": str(reading_map),
+                "判讀json": str(reading_json),
+                # ★ 決定性事實直接落進 run_state，讓「這次跑出來的理解是什麼」
+                #   不必開圖也看得到（票的驗收條件：判讀結果寫入 run_state）。
+                "判讀": reading_to_dict(reading, with_geometry=False),
+            },
         )
 
     # 都市計畫種類：案件層級輸入覆寫 Context。
@@ -286,6 +324,32 @@ def plan_case(
             "本值為規劃假設而非既有事實。"
         )
 
+    # ── ticket 04b：十三（連接部分寬度）與十四（聯外道路寬度）的量值來源。
+    #
+    # 兩者原被 PROJECT_STATUS 列為「無人負責」，實測可得，由判讀產出。
+    # ★ 判讀不可用（`reading is None`，例如 --skip-path-check）時一律留 None，
+    #   讓對應條文回「未完成判定」——不得以 0 或任何預設值頂替：0 會讓十四點
+    #   假性不通過，充足值會讓它假性通過。
+    reading = context.reading
+    connection_width_m = reading.connection_width_m if reading is not None else None
+    access_road_width_m = reading.access_road_width_m if reading is not None else None
+    if reading is None:
+        state.warn(
+            "本次執行未進行基地周邊條件判讀（判讀需資料層），十三點（連接部分寬度）"
+            "與十四點（聯外道路寬度）無量值，回「未完成判定」。"
+        )
+    else:
+        if connection_width_m is not None:
+            state.data["連接部分寬度_m"] = connection_width_m
+            state.data["連接部分寬度依據"] = reading.connection_width_basis
+        if access_road_width_m is not None:
+            state.data["聯外道路寬度_m"] = access_road_width_m
+        else:
+            state.warn(
+                "判讀未取得聯外道路寬度（無臨計畫道路邊界段或該處量不到寬度）："
+                "十四點回「未完成判定」，須人工確認臨路情形。"
+            )
+
     rows = []
     for layout in layouts:
         # ★ 建蔽率／容積率是**案件層級輸入**（計畫書「土地使用分區管制要點」的規劃
@@ -308,6 +372,14 @@ def plan_case(
             area_exemption=area_exemption,
             setback_required_boundary_count=setback_required_boundary_count,
             connection_severed_by_road=connection_severed_by_road,
+            # ★ ticket 04b 補上的兩個「無人負責」量值（PROJECT_STATUS 的拆票疏漏
+            #   表：十三、十四）。兩者都是**基地與周邊的幾何屬性**，不隨候選配置
+            #   改變，所以由判讀一次算出、對每個候選都相同——這正是它們原本落在
+            #   生成器與判準之間的空隙裡的原因。
+            #   十四點的入口 ticket 04 就開好了（`neighbor_zones` 有值），只是
+            #   從來沒有人把它傳下去；十三點則從無來源。
+            connection_width_m=connection_width_m,
+            access_road_width_m=access_road_width_m,
         )
         rows.append((layout, evaluate(metrics, ruleset)))
     state.done(

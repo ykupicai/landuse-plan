@@ -17,6 +17,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from .context import SLOPE_DEM_CAVEAT, SLOPE_METHOD_CAVEAT
+from .reading import OSM_CAVEAT, ROAD_WIDTH_CAVEAT
 from .seams import Context, Evaluation, Layout, ManualItem, Site
 
 def _fmt_actual(actual: float | None, threshold: float | None) -> str:
@@ -222,6 +223,273 @@ def write_comparison(
     return path
 
 
+# ==================================================================== ticket 04b
+
+
+def _write_reading_section(doc, context: Context) -> None:
+    """基地分析報告的「二、基地周邊條件判讀（決定性事實）」節。
+
+    ★ 這一節不是把資料再列一遍，而是把**判讀結論**寫出來：出入口只能開在哪、
+      各多寬、排水往哪、哪一側是義務側、既有街道從哪接進來、藍綠帶在哪。
+      使用者對初版的判定是「你沒有先去理解周邊的環境及都市計畫」——報告要看得出
+      產線的理解，才可能在動筆之前被糾正。
+
+    ★ 未判讀（`reading is None`）與「判讀後查無」必須寫成不同的話。前者是本次
+      少做了一件事，後者是事實。寫成同一句，讀者無從分辨。
+    """
+    doc.add_heading("二、基地周邊條件判讀（決定性事實）", level=1)
+    reading = context.reading
+    if reading is None:
+        p = doc.add_paragraph()
+        r = p.add_run(
+            "⚠ 本次執行**未進行**周邊條件判讀（判讀需資料層圖資；"
+            "`--skip-path-check` 或直接呼叫 build_context 時不執行）。"
+            "本節空白**不代表**周邊查無計畫道路、渠道或綠道，"
+            "且審議規範十三點（連接部分寬度）與十四點（聯外道路寬度）因此無量值。"
+        )
+        r.bold = True
+        return
+
+    # ── 出入口
+    doc.add_heading("（一）主要出入口面與聯外道路（十四點）", level=2)
+    if reading.primary_access is not None:
+        pa = reading.primary_access
+        p = doc.add_paragraph()
+        p.add_run(
+            f"主要出入口只能開設於**臨計畫道路**之邊界段：{pa.compass}側 "
+            f"{pa.length_m:,.1f} 公尺（佔邊界周長 {pa.perimeter_share:.1%}）"
+        ).bold = True
+        if pa.road_width_m is not None:
+            p.add_run(f"，該處計畫道路**劃設寬度** {pa.road_width_m:.1f} 公尺")
+            if pa.road_width_min_m is not None:
+                p.add_run(
+                    f"（取樣 {pa.segment_count} 段，最小 {pa.road_width_min_m:.1f}／"
+                    f"最大 {pa.road_width_max_m:.1f} 公尺）"
+                )
+        p.add_run("。")
+        others = [f for f in reading.access_frontages if f is not reading.primary_access]
+        if others:
+            doc.add_paragraph(
+                "其餘臨計畫道路段："
+                + "、".join(
+                    f"{f.compass}側 {f.length_m:,.1f} m"
+                    + (f"（路寬 {f.road_width_m:.1f} m）" if f.road_width_m else "")
+                    for f in others
+                ),
+                style="List Bullet",
+            )
+        note = doc.add_paragraph()
+        note.add_run(ROAD_WIDTH_CAVEAT).italic = True
+        doc.add_paragraph(
+            "★ 本規範十四點只要求「臨接或設置 8 公尺以上聯外道路」且有足夠容量，"
+            "**不要求二條獨立聯外道路**——「二條、其一 ≥8 公尺」是**非都市土地**"
+            "開發審議作業規範總編第 26 點的要求，兩者不可互引。"
+            "袋狀路網因此合法，但二十五點消防救災路線與袋狀端點迴車空間屬人工確認項。",
+            style="List Bullet",
+        )
+    else:
+        p = doc.add_paragraph()
+        r = p.add_run(
+            "⚠⚠ 基地**無**臨計畫道路之邊界段。依審議規範十四點，非計畫道路之邊界"
+            "（農業區、既有社區內部、渠道）不得作為法定聯外依據，且不得以「現況有路可通」"
+            "替代（現況農路或社區巷弄不是計畫道路）——本案型於此圖資下無法成立。"
+            "本產線不在此硬錯（本機分區 shp 為 2019 粗版，細長道路會判錯，"
+            "以圖資缺漏觸發硬錯屬假性硬錯），十四點回「未完成判定」。"
+        )
+        r.bold = True
+
+    # ── 連接部分寬度
+    doc.add_heading("（二）形狀連接部分最小寬度（十三點）", level=2)
+    if reading.connection_width_m is not None:
+        doc.add_paragraph(
+            f"連接部分寬度：{reading.connection_width_m:,.1f} 公尺（全國門檻 ≥30 公尺）。"
+        )
+        cb = doc.add_paragraph()
+        cb.add_run("量測依據：" + reading.connection_width_basis).italic = True
+        doc.add_paragraph(
+            "★ 地方指導原則可能遠嚴於全國門檻（例：善化都市計畫農業區變更指導原則"
+            "為聯外道路 15 公尺、連接部分 100 公尺）。此類地方版門檻屬 Layer 2，"
+            "查不到 pcode、不在全國法規資料庫，只能洽當地都發局或由使用者提供。",
+            style="List Bullet",
+        )
+    else:
+        doc.add_paragraph("連接部分寬度：量測失敗，須人工判讀。").bold = True
+
+    # ── 排水
+    doc.add_heading("（三）排水出口與滯洪設施配置側", level=2)
+    if reading.drainage_outlet_compass:
+        p = doc.add_paragraph()
+        p.add_run(
+            f"排水出口／滯洪設施應配置於**{reading.drainage_outlet_compass}**側。"
+        ).bold = True
+    ob = doc.add_paragraph()
+    ob.add_run(reading.drainage_outlet_basis).italic = True
+
+    irrig = [c for c in reading.channels if c.kind == "灌溉渠道"]
+    drain = [c for c in reading.channels if c.kind == "排水渠道"]
+    doc.add_paragraph(
+        "★ **灌溉渠道與排水渠道分列**，兩者法規意義不同，不得併稱「溝渠」：",
+        style="List Bullet",
+    )
+    if irrig:
+        doc.add_paragraph(
+            f"灌溉渠道 {len(irrig)} 條，最近者「{irrig[0].name}」"
+            f"（{irrig[0].channel_class}）位於{irrig[0].compass}側 "
+            f"{irrig[0].distance_m:.1f} 公尺。"
+            "依判讀規則不得作為開發區排水之受納水體；二十二點另要求原有水路、農路功能"
+            "應儘量維持，大會意見要求補充現況農水路走向及開發後影響與減緩措施。",
+            style="List Bullet",
+        )
+    else:
+        doc.add_paragraph("搜尋範圍內查無灌溉渠道。", style="List Bullet")
+    if drain:
+        doc.add_paragraph(
+            f"排水渠道 {len(drain)} 條，最近者「{drain[0].name}」"
+            f"（{drain[0].channel_class}）位於{drain[0].compass}側 "
+            f"{drain[0].distance_m:.1f} 公尺。"
+            "縱使鄰近，若須跨越農地到達，涉搭排同意與用地取得，非可行路徑——"
+            "**不得**逕以「鄰既有排水路側」決定滯洪設施位置。",
+            style="List Bullet",
+        )
+    else:
+        doc.add_paragraph("搜尋範圍內查無排水渠道。", style="List Bullet")
+
+    # ── 隔離綠帶
+    doc.add_heading("（四）隔離綠帶義務側（二十六點）", level=2)
+    if reading.greenbelt_frontages:
+        share = (
+            reading.greenbelt_length_m / reading.boundary_length_m
+            if reading.boundary_length_m else 0.0
+        )
+        p = doc.add_paragraph()
+        p.add_run(
+            f"毗鄰農業區之邊界段共 {reading.greenbelt_length_m:,.1f} 公尺"
+            f"（佔邊界周長 {share:.1%}）："
+            + "、".join(
+                f"{f.compass}側 {f.length_m:,.1f} m" for f in reading.greenbelt_frontages
+            )
+            + "。"
+        ).bold = True
+        doc.add_paragraph(
+            f"以 10 公尺寬計，隔離綠帶面積 {reading.greenbelt_area_m2:,.1f} ㎡"
+            + (
+                f"＝基地 {reading.greenbelt_share_of_site:.2%}"
+                if reading.greenbelt_share_of_site is not None else ""
+            )
+            + "。隔離綠帶編為「綠地」用地者計入三十六點（公園、綠地、廣場、兒童遊樂場 "
+            "≥10%）之分子；未編定者僅為退縮空間，三十六點須另尋面積。",
+            style="List Bullet",
+        )
+    else:
+        doc.add_paragraph("基地無毗鄰農業區之邊界段，二十六點隔離綠帶義務側為 0。")
+    if reading.greenbelt_exempt_frontages:
+        doc.add_paragraph(
+            "二十六點但書候選（面臨具隔離功能之公共水域或永久性公共綠地空地）："
+            + "、".join(
+                f"{f.compass}側{f.zone} {f.length_m:,.1f} m"
+                for f in reading.greenbelt_exempt_frontages
+            )
+            + "。★ 但書之**認定**須人工確認該綠地／水域是否具隔離功能且為永久性，"
+            "產線不得代為豁免。",
+            style="List Bullet",
+        )
+
+    # ── 逐段介面
+    doc.add_heading("（五）基地邊界逐段介面", level=2)
+    if reading.frontages:
+        table = doc.add_table(rows=1, cols=6)
+        table.style = "Light Grid Accent 1"
+        hdr = table.rows[0].cells
+        for i, h in enumerate(
+            ["方位", "介面類別", "分區", "長度(公尺)", "佔周長", "該處路寬(公尺)"]
+        ):
+            hdr[i].text = h
+        for f in sorted(reading.frontages, key=lambda x: -x.length_m):
+            row = table.add_row().cells
+            row[0].text = f.compass
+            row[1].text = f.kind
+            row[2].text = f.zone or "（未標註）"
+            row[3].text = f"{f.length_m:,.1f}"
+            row[4].text = f"{f.perimeter_share:.1%}"
+            if f.road_width_m is None:
+                row[5].text = "—"
+            else:
+                row[5].text = f"{f.road_width_m:.1f}" + (
+                    "（⚠ 取樣離散，降為初判）" if f.road_width_dispersed else ""
+                )
+        cav = doc.add_paragraph()
+        cav.add_run(
+            "★ 方位由**幾何位置**判定（該段中點群重心相對基地重心的方位角），"
+            "不是外法向的算術平均——後者在不規則邊界上會落在扇形外"
+            "（實測踩過：西側的路段被算成「外法向 159°（南南東）」）。"
+            "★ 長度為逐段弦長之和，合計會略小於真實周長（善化案為 98.1%）。"
+        ).italic = True
+    else:
+        doc.add_paragraph("未取得邊界介面判讀（見本節末備註）。")
+
+    # ── 既有街道端頭與藍綠帶
+    doc.add_heading("（六）既有街道端頭與藍綠帶串聯對象（二十七點）", level=2)
+    if reading.street_ends:
+        for e in reading.street_ends:
+            doc.add_paragraph(
+                f"{e.compass}側 {e.distance_m:.1f} 公尺外有計畫道路端頭"
+                f"（來源：{e.source}），為道路系統延伸接入之候選點。",
+                style="List Bullet",
+            )
+    else:
+        doc.add_paragraph("搜尋範圍內查無計畫道路端頭。", style="List Bullet")
+
+    if reading.greenways:
+        seen = set()
+        for w in reading.greenways:
+            if w.name in seen:
+                continue
+            seen.add(w.name)
+            doc.add_paragraph(
+                f"綠道／自行車道「{w.name}」位於{w.compass}側 {w.distance_m:.1f} 公尺"
+                f"（OSM highway={w.highway}）——藍綠帶串聯對象。",
+                style="List Bullet",
+            )
+    elif reading.osm_ways:
+        doc.add_paragraph(
+            "OSM 範圍內查無自行車道／綠道（highway=cycleway）。", style="List Bullet"
+        )
+
+    named = [w for w in reading.osm_ways if w.name != "無名"]
+    if named:
+        doc.add_paragraph(
+            f"OSM 現況街道（{reading.osm_status}）：共 {len(reading.osm_ways)} 條 highway、"
+            f"{len(named)} 條具名稱。最近者："
+            + "、".join(
+                f"{w.name}（{w.highway}"
+                + (f"，ref={w.ref}" if w.ref else "")
+                + f"，{w.compass}側 {w.distance_m:.1f} m）"
+                for w in named[:6]
+            )
+            + "。",
+            style="List Bullet",
+        )
+        oc = doc.add_paragraph()
+        oc.add_run(
+            OSM_CAVEAT
+            + " 本機「市區道路（路街／巷弄）」圖層在部分地區為 0 筆"
+            "（善化一帶實測即是），**不可**據以判定「無既有街道」——"
+            "這是接 OSM 的直接理由。"
+        ).italic = True
+
+    # ── 判讀備註與降級
+    doc.add_heading("（七）判讀備註與本次降級紀錄", level=2)
+    if reading.degradations:
+        p = doc.add_paragraph()
+        p.add_run("⚠ 本次判讀降級（少做了下列項目，**不得**視為「周邊查無」）：").bold = True
+        for dg in reading.degradations:
+            doc.add_paragraph(dg, style="List Bullet")
+    else:
+        doc.add_paragraph("本次判讀無降級項目。")
+    for n in reading.notes:
+        doc.add_paragraph(n, style="List Bullet")
+
+
 # ==================================================================== ticket 04
 
 
@@ -262,7 +530,9 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     def _is_road_row(z: dict) -> bool:
         return "道路" in str(z.get("資料來源", ""))
 
-    doc.add_heading("二、周邊都市計畫分區組成與距離", level=1)
+    _write_reading_section(doc, context)
+
+    doc.add_heading("三、周邊都市計畫分區組成與距離", level=1)
     general_rows = [z for z in context.neighbor_zones if not _is_road_row(z)]
     if general_rows:
         table = doc.add_table(rows=1, cols=5)
@@ -280,7 +550,7 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     else:
         doc.add_paragraph("查無周邊都市計畫分區資料。")
 
-    doc.add_heading("三、聯外道路檢核（含連接部分寬度）", level=1)
+    doc.add_heading("四、聯外道路檢核（粗篩；法定量值見「二、判讀」）", level=1)
     road_rows = [z for z in context.neighbor_zones if _is_road_row(z)]
     road_source = road_rows[0].get("資料來源", "本機都市計畫分區shp") if road_rows else "本機都市計畫分區shp"
     p3 = doc.add_paragraph()
@@ -323,7 +593,7 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     else:
         doc.add_paragraph("基地邊界 2 公尺範圍內未偵測到直接相鄰的道路用地分區，需人工現場確認臨路情形。")
 
-    doc.add_heading("四、既有紋理錨點", level=1)
+    doc.add_heading("五、既有紋理錨點", level=1)
     if context.anchors:
         counts = Counter(a.kind for a in context.anchors)
         for kind, n in counts.items():
@@ -335,7 +605,7 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     else:
         doc.add_paragraph("查無既有紋理錨點（既有計畫道路／溝渠／既有社區）。")
 
-    doc.add_heading("五、坡度與口徑聲明", level=1)
+    doc.add_heading("六、坡度與口徑聲明", level=1)
     if context.slope_pct is not None:
         doc.add_paragraph(f"平均坡度：{context.slope_pct:.1f}%（來源：{context.slope_source}）")
     else:
@@ -349,7 +619,7 @@ def write_site_analysis(path: Path, site: Site, context: Context) -> Path:
     caveat2 = doc.add_paragraph()
     caveat2.add_run(SLOPE_DEM_CAVEAT + "。")
 
-    doc.add_heading("六、待人工確認清單", level=1)
+    doc.add_heading("七、待人工確認清單", level=1)
     if context.notes:
         for n in context.notes:
             doc.add_paragraph(n, style="List Bullet")
