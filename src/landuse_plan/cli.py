@@ -65,6 +65,49 @@ def main(argv: list[str] | None = None) -> int:
         help="容積率%%。同上，為案件層級輸入",
     )
     ap.add_argument(
+        "--plan-category",
+        default=None,
+        choices=[
+            "直轄市計畫",
+            "省轄市計畫",
+            "縣轄市計畫",
+            "鄉街計畫",
+            "鎮計畫",
+            "特定區計畫",
+        ],
+        help="都市計畫種類。決定十二Ⅰ 的最小面積門檻：前三者 ≥3 公頃、後三者 ≥5 公頃。"
+        "★ 本產線刻意**不推**這個值——計畫種類載於計畫書，計畫區名看不出來"
+        "（如「善化都市計畫」原為鎮計畫，縣市合併後未必重新指定），"
+        "推錯會讓 4 公頃的特定區計畫案被 3 公頃門檻放行（假性通過）",
+    )
+    # ── 案件層級的法定擬制／但書／主張。三者語意不同，旗標也分開（見 seams.py）。
+    ap.add_argument(
+        "--area-exemption",
+        default=None,
+        metavar="款次描述",
+        help="十二Ⅱ 面積門檻例外之**主張**（如「四周為 8 公尺以上計畫道路阻隔」）。"
+        "例外之認定屬都委會裁量，產線不會因主張而判通過，只會轉為待人工確認",
+    )
+    ap.add_argument(
+        "--setback-required-boundaries",
+        type=int,
+        default=None,
+        metavar="N",
+        help="二十六點**須設置**隔離綠地或退縮建築之毗鄰邊界段數。"
+        "0 ＝ 全部邊界皆屬但書豁免（面臨公共水域或永久性公共綠地空地）；"
+        "N>0 ＝ 有 N 段須設置。刻意用計數不用是非值——「任一側臨河即豁免」"
+        "會讓三面臨農業區、完全沒退縮的方案通過",
+    )
+    ap.add_argument(
+        "--connection-severed-by-road",
+        dest="connection_severed",
+        action="store_const",
+        const=True,
+        default=None,
+        help="十三後段之**事實認定**：基地為既成道路或都市計畫道路分隔者，"
+        "視同完整連接（不受連接部分 ≥30 公尺拘束）",
+    )
+    ap.add_argument(
         "--skip-path-check",
         action="store_true",
         help="略過資料層路徑硬檢查（僅供合成基地測試；正式執行不得使用）",
@@ -103,6 +146,10 @@ def main(argv: list[str] | None = None) -> int:
             substitute_land_ratio=args.substitute_land_ratio,
             building_coverage_pct=args.building_coverage,
             floor_area_ratio_pct=args.floor_area_ratio,
+            plan_category=args.plan_category,
+            area_exemption=args.area_exemption,
+            setback_required_boundary_count=args.setback_required_boundaries,
+            connection_severed_by_road=args.connection_severed,
             gen_params=gen_params or None,
         )
     except DataPathError as e:

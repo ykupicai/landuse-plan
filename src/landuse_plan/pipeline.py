@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 from pathlib import Path
@@ -144,6 +145,13 @@ def plan_case(
     substitute_land_ratio: float | None = None,
     building_coverage_pct: float | None = None,
     floor_area_ratio_pct: float | None = None,
+    # 都市計畫種類（十二Ⅰ 的 3／5 公頃分支）。**案件層級輸入，產線刻意不推**——
+    # 計畫種類載於計畫書，計畫區名看不出來。給值時覆寫 context 的判定。
+    plan_category: str | None = None,
+    # 案件層級的法定擬制／但書／主張。三者語意不同，見 seams.LayoutMetrics 的註解。
+    area_exemption: str | None = None,
+    setback_required_boundary_count: int | None = None,
+    connection_severed_by_road: bool | None = None,
     gen_params: dict | None = None,
     resume: bool = True,
 ) -> Path:
@@ -158,6 +166,9 @@ def plan_case(
         substitute_land_ratio=substitute_land_ratio,
         building_coverage_pct=building_coverage_pct,
         floor_area_ratio_pct=floor_area_ratio_pct,
+        area_exemption=area_exemption,
+        setback_required_boundary_count=setback_required_boundary_count,
+        connection_severed_by_road=connection_severed_by_road,
         gen_params=gen_params,
     )
     if state.fingerprint and state.fingerprint != fp:
@@ -197,6 +208,17 @@ def plan_case(
             "build_context",
             {"zone_source": context.zone_source, "site_analysis": str(site_analysis)},
         )
+
+    # 都市計畫種類：案件層級輸入覆寫 Context。
+    #
+    # ★ 產線刻意不推這個值。實測（善化案）：對位正確判出「善化都市計畫」，但
+    #   `plan_category` 仍為 None——計畫區名看不出計畫種類（善化原為鎮計畫，
+    #   臺南縣市合併後計畫本身未必重新指定）。硬推的風險是把 4 公頃的特定區計畫案
+    #   （門檻 5 公頃）用 3 公頃門檻放行，方向是假性通過。
+    #   沒給值時十二點回「未完成判定」，比推錯誠實。
+    if plan_category:
+        context = dataclasses.replace(context, plan_category=plan_category)
+        state.data["都市計畫種類"] = f"{plan_category}（案件層級輸入，非產線推定）"
 
     # ── generate
     if can_skip("generate"):
@@ -248,6 +270,22 @@ def plan_case(
             f"Layer 2 未建檔（{context.plan_area or '計畫區未判定'}）：Gate 結果僅供參考"
         )
 
+    # 代用地：允許以**比例**宣告，不強迫使用者換算成平方公尺。
+    #
+    # ★ 實測踩過（善化案）：使用者說「代用地以 5%」，換算成 4,226.7815 ㎡ 傳進來，
+    #   metrics 再除回基地面積比對 0.05——兩次十進位↔二進位轉換的誤差累積到相對
+    #   4e-9，超過 `_REL_TOL`（1e-9），於是一個宣告上剛好 5% 的案子被判不通過。
+    #   判準沒錯、使用者輸入也沒錯，是**介面逼人做一次不必要的來回換算**。
+    #   以比例宣告時直接由基地面積導出，比較就精確落在門檻上。
+    effective_substitute_m2 = substitute_land_area_m2
+    if substitute_land_area_m2 <= 0 and substitute_land_ratio is not None:
+        effective_substitute_m2 = substitute_land_ratio * site.area_m2
+        state.warn(
+            f"代用地以比例宣告（{substitute_land_ratio:.2%}），面積由基地面積導出為 "
+            f"{effective_substitute_m2:,.2f} ㎡。**代用地須實際取得並登載**，"
+            "本值為規劃假設而非既有事實。"
+        )
+
     rows = []
     for layout in layouts:
         # ★ 建蔽率／容積率是**案件層級輸入**（計畫書「土地使用分區管制要點」的規劃
@@ -263,10 +301,13 @@ def plan_case(
             layout,
             site.area_m2,
             context,
-            substitute_land_area_m2=substitute_land_area_m2,
+            substitute_land_area_m2=effective_substitute_m2,
             target_zone=target_zone,
             building_coverage_pct=p.get("building_coverage_pct", building_coverage_pct),
             floor_area_ratio_pct=p.get("floor_area_ratio_pct", floor_area_ratio_pct),
+            area_exemption=area_exemption,
+            setback_required_boundary_count=setback_required_boundary_count,
+            connection_severed_by_road=connection_severed_by_road,
         )
         rows.append((layout, evaluate(metrics, ruleset)))
     state.done(

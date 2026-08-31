@@ -19,6 +19,29 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from .context import SLOPE_DEM_CAVEAT, SLOPE_METHOD_CAVEAT
 from .seams import Context, Evaluation, Layout, ManualItem, Site
 
+def _fmt_actual(actual: float | None, threshold: float | None) -> str:
+    """把實際值格式化到「足以解釋判定結果」的精度。
+
+    ★ 實測踩過的顯示缺陷：善化案代用地實際 0.049999982、門檻 0.05，判不通過是
+      **正確的**（短少 0.0015 ㎡），但表上 `round(x, 6)` 把它印成 0.05，於是欄位
+      讀起來是「實際 0.05、門檻 0.05、不通過」——任何人看到都會以為工具壞了，
+      然後去查一個沒壞的東西。判定正確但無法解釋，實務上跟判錯一樣糟。
+
+    做法：從 6 位開始加位數，直到印出來的值與門檻**看得出差別**（上限 15 位，
+    浮點有效位數上限）。兩者真的相等時就停在 6 位。
+    """
+    if actual is None:
+        return ""
+    if threshold is None:
+        return f"{round(actual, 6):g}"
+    for digits in range(6, 16):
+        a = f"{actual:.{digits}f}".rstrip("0").rstrip(".")
+        t = f"{threshold:.{digits}f}".rstrip("0").rstrip(".")
+        if a != t or actual == threshold:
+            return a
+    return f"{actual:.15f}"
+
+
 _WARN_FILL = PatternFill("solid", fgColor="FFF3CD")
 _FAIL_FILL = PatternFill("solid", fgColor="F8D7DA")
 _UNDET_FILL = PatternFill("solid", fgColor="E2E3E5")
@@ -122,7 +145,7 @@ def write_comparison(
                     it.條號,
                     it.名稱,
                     it.類型,
-                    round(it.actual, 6) if it.actual is not None else "",
+                    _fmt_actual(it.actual, it.threshold),
                     it.threshold if it.threshold is not None else "",
                     result,
                     it.provenance,
