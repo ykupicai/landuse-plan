@@ -181,6 +181,47 @@ CASES = [
      '            "★ 初版規則「滯洪設施配鄰既有排水路側」**方向相反，已作廢**"',
      '            "（略）"',
      T + "test_滯洪不得配到排水渠道側_那是已作廢的反向規則"),
+    # ── ④ 滯洪：宣告 vs 量測（code-review 抓到的無聲錯誤）
+    ("滯洪不量實際落點（回到只宣告方位）", SRC / "generate.py",
+     "    det_dists = sorted(\n"
+     "        (round(pp.distance(access.line), 1), round(pp.area, 1)) for pp in det_parts\n"
+     "    )",
+     "    det_dists = [(0.0, round(sum(pp.area for pp in det_parts), 1))]",
+     T + "test_滯洪實際落點必須量出來而不是只宣告[方整]"),
+    ("滯洪距離量到基地重心而不是臨路段", SRC / "generate.py",
+     "        (round(pp.distance(access.line), 1), round(pp.area, 1)) for pp in det_parts",
+     "        (round(pp.distance(site_geom.centroid), 1), round(pp.area, 1)) for pp in det_parts",
+     T + "test_滯洪實際落點必須量出來而不是只宣告[方整]"),
+    ("滯洪偏離不留痕（★ 交付宣稱與幾何不符卻沒有任何徵兆）", SRC / "generate.py",
+     "    if det_far:\n        params[\"滯洪池_偏離臨路段側\"] = (",
+     "    if False:\n        params[\"滯洪池_偏離臨路段側\"] = (",
+     T + "test_滯洪偏離臨路段側必須留痕"),
+    ("滯洪偏離判定恆為空（門檻形同不存在）", SRC / "generate.py",
+     "    det_far = [(dd, aa) for dd, aa in det_dists if dd > det_far_thr]",
+     "    det_far = []",
+     T + "test_滯洪偏離臨路段側必須留痕"),
+    ("滯洪偏離留痕恆為真（訊號變雜訊）", SRC / "generate.py",
+     "    if det_far:\n        params[\"滯洪池_偏離臨路段側\"] = (",
+     "    if True:\n        params[\"滯洪池_偏離臨路段側\"] = (",
+     T + "test_滯洪未偏離時不得留痕"),
+    ("方位欄改回會被當成事實讀的名字", SRC / "generate.py",
+     '        "滯洪池_規則指定方位": access.compass,',
+     '        "滯洪池_方位": access.compass,',
+     T + "test_滯洪實際落點必須量出來而不是只宣告[方整]"),
+    ("配置改回「先找整塊塞得下的」（退而取遠塊）", SRC / "generate.py",
+     "            done = False\n            for blk in ranked[:_MAX_CUT_ATTEMPTS]:",
+     "            if whole is not None:\n"
+     "                assigned.append((use, whole))\n"
+     "                available.remove(whole)\n"
+     "                got += whole.area\n"
+     "                continue\n"
+     "            done = False\n            for blk in ranked[:_MAX_CUT_ATTEMPTS]:",
+     T + "test_滯洪優先自靠排水側的街廓切出_不得退而取遠塊"),
+    ("滯洪聲明不點名兩個軸（與方位欄互相抵銷）", SRC / "generate.py",
+     '            "★ 這裡有**兩個軸**，不要混讀："',
+     '            "（略）"',
+     T + "test_滯洪聲明須同時涵蓋區位與面積"),
+
     ("滯洪聲明只提區位、不提面積是殘額", SRC / "generate.py",
      '            f"面積 {max(det_residual, det_min):,.0f} ㎡ 是「公設目標扣除隔離綠帶、道路、"\n'
      '            f"鄰里公園後的**殘額**」"',

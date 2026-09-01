@@ -97,6 +97,7 @@ class PlacementParams:
     出入口位置檔位: tuple[float, ...]
     鄰里公園最小面積_m2: float
     滯洪設施最小佔基地比例: float
+    滯洪偏離臨路段側門檻_m: float
     公設目標比例: dict[str, float]
     公園綠地目標比例: float
     餘裕: float
@@ -211,7 +212,8 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
     for key in (
         "隔離綠帶寬度_m", "隔離綠帶最小可編定面積_m2", "道路層級寬度_m",
         "街廓目標面積_m2", "街廓深度上下限_m", "出入口位置檔位",
-        "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例", "公設目標比例",
+        "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例",
+        "滯洪偏離臨路段側門檻_m", "公設目標比例",
         "公園綠地目標比例", "餘裕", "道路率合理區間",
     ):
         _require(q, key, "配置參數")
@@ -268,6 +270,7 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         出入口位置檔位=entries,
         鄰里公園最小面積_m2=float(q["鄰里公園最小面積_m2"]),
         滯洪設施最小佔基地比例=float(q["滯洪設施最小佔基地比例"]),
+        滯洪偏離臨路段側門檻_m=float(q["滯洪偏離臨路段側門檻_m"]),
         公設目標比例={str(k): float(v) for k, v in q["公設目標比例"].items()},
         公園綠地目標比例=float(q["公園綠地目標比例"]),
         餘裕=float(q["餘裕"]),

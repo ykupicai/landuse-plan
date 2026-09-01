@@ -1269,11 +1269,16 @@ def _build_one(
                 ),
                 None,
             )
-            if whole is not None:
-                assigned.append((use, whole))
-                available.remove(whole)
-                got += whole.area
-                continue
+            # ★ **先試切最靠排水側的街廓，切不動才整塊指派。**
+            #
+            #   原本的順序是「先找整塊塞得下的」——`ranked` 雖然依排水方向排序，
+            #   但「塞得下」這個條件會跳過靠排水側的大塊、挑到遠處的小塊；
+            #   而且下一輪還會再挑一塊，滯洪因此被配成 2~3 塊散在基地各處。
+            #   善化案實測：**8/12 個候選有滯洪面積落在離臨路段 100 公尺以外，
+            #   L0008 是整個滯洪設施都不在它宣稱的那一側**，而 params 的方位欄
+            #   照樣寫「西北」、聲明照樣寫「臨計畫道路側」——報表上看不出異常。
+            #   改為先切之後：滯洪在 12 個候選中全部收斂成**單一塊**，
+            #   偏離降為 1/12（那一個是先天限制，已在 params 標明，不淘汰）。
             done = False
             for blk in ranked[:_MAX_CUT_ATTEMPTS]:
                 cut = cut_piece(
@@ -1291,6 +1296,13 @@ def _build_one(
                 got += piece.area
                 done = True
                 break
+            if done:
+                break
+            if whole is not None:
+                assigned.append((use, whole))
+                available.remove(whole)
+                got += whole.area
+                continue
             if not done:
                 blk = ranked[0]
                 assigned.append((use, blk))
@@ -1344,6 +1356,21 @@ def _build_one(
     for g in frag_parts:
         parcels.append(Parcel(use=frag_use, geom=g, area_m2=g.area))
     parcels.append(Parcel(use="道路用地", geom=road_final, area_m2=road_final.area))
+
+    # ── ④ 驗算：滯洪**實際**落在哪，不是只宣告。
+    #
+    # ★ 方位是宣告的意圖，不是量測的結果，中間原本沒有人核對——`滯洪池_方位` 是
+    #   寫死的 `access.compass`，而滯洪會被切成數塊散在基地各處。這是本產線最忌
+    #   的失效型態：報表上看不出任何異常，Gate 也沒有一項會紅。
+    det_parts = [
+        pp for p in parcels if p.use == "滯洪池" for pp in parts_of(p.geom)
+    ]
+    det_dists = sorted(
+        (round(pp.distance(access.line), 1), round(pp.area, 1)) for pp in det_parts
+    )
+    det_far_thr = P.滯洪偏離臨路段側門檻_m
+    det_far = [(dd, aa) for dd, aa in det_dists if dd > det_far_thr]
+    det_area_total = sum(aa for _dd, aa in det_dists) or 1.0
 
     公設面積 = sum(p.area_m2 for p in parcels if _is_public(p.use))
     公園綠地面積 = sum(p.area_m2 for p in parcels if p.use in PARK_GREEN_USES)
@@ -1416,12 +1443,32 @@ def _build_one(
         "隔離綠帶_依據": gb.basis,
         # ── ④ 滯洪
         "滯洪池_面積_m2": round(sum(g.area for u, g in assigned if u == "滯洪池"), 1),
-        "滯洪池_方位": access.compass,
+        # ★ 欄名刻意是「規則指定」不是「方位」：它是規則要求配過去的**目標**側，
+        #   不是量出來的實際位置。原本叫 `滯洪池_方位` 會被當成事實讀，而實際位置
+        #   由下面三個量值回報。
+        "滯洪池_規則指定方位": access.compass,
+        "滯洪池_塊數": len(det_parts),
+        "滯洪池_各塊距臨路段_m": [
+            {"距臨路段_m": dd, "面積_m2": aa} for dd, aa in det_dists
+        ],
+        "滯洪池_最遠距臨路段_m": det_dists[-1][0] if det_dists else None,
+        "滯洪池_偏離臨路段側門檻_m": det_far_thr,
+        "滯洪池_偏離臨路段側面積_m2": round(sum(aa for _dd, aa in det_far), 1),
+        "滯洪池_偏離臨路段側佔滯洪面積": round(
+            sum(aa for _dd, aa in det_far) / det_area_total, 4
+        ),
         "滯洪區位聲明": (
             "【滯洪設施：**區位與面積都不是計算結果**】"
-            f"區位＝臨計畫道路側（{access.compass}，＝判讀的排水出口側），依 "
-            "`基地判讀規則.yaml` `drainage_outlet`（使用者專業判斷級）之規則推定，"
-            "**非高程或水理分析**（本次無 DEM 亦未做逕流計算）；"
+            f"區位＝臨計畫道路側（{access.compass}，＝判讀的排水出口側）。"
+            "★ 這裡有**兩個軸**，不要混讀："
+            "①**方位本身**由判讀（04b）實算而得，不是方位預設表的退回值"
+            f"（見 `公設方位_是否退回方位預設表`＝{含規則推定}）；"
+            "②但**「滯洪應配於臨計畫道路側」這條規則**是 `基地判讀規則.yaml` "
+            "`drainage_outlet`（使用者專業判斷級）的推定，**非高程或水理分析**"
+            "（本次無 DEM 亦未做逕流計算）。"
+            f"★ 實際落點另見 `滯洪池_各塊距臨路段_m`（最遠 "
+            f"{det_dists[-1][0] if det_dists else 0:,.1f} m）——"
+            "宣告的意圖與量出來的位置是兩件事；"
             f"面積 {max(det_residual, det_min):,.0f} ㎡ 是「公設目標扣除隔離綠帶、道路、"
             f"鄰里公園後的**殘額**」"
             + (
@@ -1484,7 +1531,11 @@ def _build_one(
             "provenance": hy.provenance,
         },
         "公設區位依據": 區位依據,
-        "區位含規則推定": 含規則推定,
+        # ★ 欄名刻意寫全：它問的是「**方位**有沒有退回方位預設表」這一個軸，
+        #   與「滯洪應配於道路側**這條規則**本身是推定」是另一個軸。
+        #   原本叫 `區位含規則推定`，與滯洪聲明裡的「依規則推定」讀起來互相抵銷，
+        #   而看報表的人只會記住 False。
+        "公設方位_是否退回方位預設表": 含規則推定,
         # ── 明確未做的事（不得靜默）
         "人行步道": (
             "★ 本版**未模擬人行步道**：三十七點（主要道路人行步道 ≥1.5 m）因此無量值，"
@@ -1501,6 +1552,20 @@ def _build_one(
             "列待人工確認。本規範不要求二條獨立聯外道路（那是非都市總編§26，不可互引）。"
         ),
     }
+    if det_far:
+        params["滯洪池_偏離臨路段側"] = (
+            f"滯洪設施有 {len(det_far)} 塊、合計 {sum(aa for _dd, aa in det_far):,.0f} ㎡"
+            f"（佔滯洪面積 {sum(aa for _dd, aa in det_far) / det_area_total:.1%}）"
+            f"離臨路段超過 {det_far_thr:g} m，最遠 {det_dists[-1][0]:,.1f} m。"
+            "★ 這一塊的出流必須**穿越整個開發區**才到得了道路側溝，"
+            "而『不得排入農業灌溉渠道、須往道路側溝排』正是 `drainage_outlet`"
+            "（使用者專業判斷級）要避免的情形——**須人工覆核排水路徑是否可行**。"
+            "成因：靠排水側的街廓已被鄰里公園取用或尺寸切不動，配置程式退而取較遠者。"
+            "可照做的調整：改 `--park-positions 鄰既有社區`（把公園讓開排水側）、"
+            "或改小 `--block-areas`（讓靠排水側切得出合格的塊）。"
+            "★ 本項只標明**不淘汰**——淘汰會把「殘額配置的先天限制」偽裝成「無解」，"
+            "那是本產線最忌的失效型態（同 `道路率超出合理區間`）。"
+        )
     if not (lo <= road_ratio <= hi):
         params["道路率超出合理區間"] = (
             f"道路率 {road_ratio:.2%} 落在合理區間 {lo:.0%}~{hi:.0%} 之外。"

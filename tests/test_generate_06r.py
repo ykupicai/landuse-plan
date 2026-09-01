@@ -219,6 +219,40 @@ def l_shaped_site() -> Site:
     return Site(geom=g, area_m2=g.area, source="L 形基地")
 
 
+def long_arm_site() -> tuple[Site, Context]:
+    """出入口開在一條長臂末端的基地——**滯洪必然離臨路段很遠**。
+
+    臂寬 40 公尺，扣掉路網之後容不下滯洪量體，配置只能退到主體，
+    距臨路段 151~181 公尺。用來釘住「偏離必須留痕」這條防線：
+    方整基地上滯洪一律貼著臨路段（最遠 6.9 公尺），對這條完全沒有鑑別力。
+    """
+    x0, y0 = ORIGIN
+    g = Polygon([
+        (x0, y0), (x0 + 300, y0), (x0 + 300, y0 + 260), (x0, y0 + 260),
+        (x0, y0 + 190), (x0 - 140, y0 + 190), (x0 - 140, y0 + 150), (x0, y0 + 150),
+    ])
+    site = Site(geom=g, area_m2=g.area, source="長臂基地（出入口在臂端）")
+    acc = _frontage_between(g, "計畫道路", "計畫道路用地", "西",
+                            (x0 - 140, y0 + 190), (x0 - 140, y0 + 150), road_width=40.0)
+    ag = _frontage_between(g, "農業區", "農業區", "南", (x0, y0), (x0 + 300, y0))
+    comm = _frontage_between(g, "既有社區", "住宅區", "東",
+                             (x0 + 300, y0), (x0 + 300, y0 + 260))
+    reading = SiteReading(
+        site_area_m2=site.area_m2, boundary_length_m=g.exterior.length,
+        frontages=(acc, ag, comm), access_frontages=(acc,), primary_access=acc,
+        access_road_width_m=40.0, greenbelt_frontages=(ag,),
+        greenbelt_length_m=ag.length_m, drainage_outlet_compass="西",
+    )
+    return site, Context(reading=reading)
+
+
+@lru_cache(maxsize=None)
+def swept_long_arm():
+    site, ctx = long_arm_site()
+    layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    return site, ctx, tuple(layouts), rep
+
+
 def pinched_site() -> Site:
     """腰部 19 公尺、末端有一塊 190 ㎡ 小地的基地。
 
@@ -922,6 +956,101 @@ def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
         assert "已作廢" in 依據, "須點名被取代的舊規則，否則接手者會改回去"
 
 
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_滯洪實際落點必須量出來而不是只宣告(名稱):
+    """★ 本票交票後由 code-review 抓到的無聲錯誤：`滯洪池_方位` 是寫死的
+    `access.compass`，而滯洪會被切成 2~3 塊散在基地各處。善化案實測
+    **8/12 個候選有滯洪面積落在離臨路段 100 公尺以外，L0008 是整個滯洪設施都不在
+    它宣稱的那一側**——而 params 的方位欄照樣寫「西北」、聲明照樣寫
+    「臨計畫道路側」，Gate 沒有任何一項會紅。
+
+    **方位是宣告的意圖，不是量測的結果。** 兩者都要有，而且要分得開。
+    """
+    site, ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+    line = resolve_access(site, ctx, {}).line
+    for lay in layouts:
+        p = lay.params
+        # 欄名必須讀得出「這是規則指定的目標」，不是實際位置
+        assert "滯洪池_規則指定方位" in p and "滯洪池_方位" not in p, (
+            "`滯洪池_方位` 會被當成事實讀；規則指定的目標側要在欄名上說清楚"
+        )
+        塊 = p["滯洪池_各塊距臨路段_m"]
+        assert 塊, "滯洪的實際落點必須逐塊量出來"
+        assert len(塊) == p["滯洪池_塊數"]
+        assert sum(x["面積_m2"] for x in 塊) == pytest.approx(p["滯洪池_面積_m2"], abs=1.0)
+        assert p["滯洪池_最遠距臨路段_m"] == pytest.approx(max(x["距臨路段_m"] for x in 塊))
+        # 量的必須是「到臨路段」的距離，不是到別的東西
+        實測 = sorted(
+            round(g.distance(line), 1)
+            for pc in lay.parcels if pc.use == "滯洪池"
+            for g in parts_of(pc.geom)
+        )
+        assert [x["距臨路段_m"] for x in 塊] == pytest.approx(實測, abs=0.2)
+        # ★ 跨所有測資的不變式：**偏離 ⇔ 留痕**。少了任一個方向都不行——
+        #   有偏離沒留痕是無聲錯誤；沒偏離卻留痕會讓使用者學會忽略這個訊號。
+        thr = load_placement_rules().params.滯洪偏離臨路段側門檻_m
+        偏離 = p["滯洪池_最遠距臨路段_m"] > thr
+        assert 偏離 == ("滯洪池_偏離臨路段側" in p), f"{名稱}/{lay.layout_id} 偏離與留痕不一致"
+        assert 偏離 == (p["滯洪池_偏離臨路段側面積_m2"] > 0.0)
+
+
+def test_滯洪偏離臨路段側必須留痕():
+    """★ 偏離時要**說出來**：那一塊的出流必須穿越整個開發區才到得了道路側溝，
+    而那正是 `drainage_outlet`（使用者專業判斷級）要避免的情形。
+
+    照 `道路率超出合理區間` 的模式：標明、說明成因、給可照做的調整、**不淘汰**
+    （淘汰會把「殘額配置的先天限制」偽裝成「無解」）。
+    """
+    _site, _ctx, layouts, _rep = swept_long_arm()
+    assert layouts, "偏離不得導致淘汰"
+    rules = load_placement_rules()
+    thr = rules.params.滯洪偏離臨路段側門檻_m
+    for lay in layouts:
+        p = lay.params
+        assert p["滯洪池_最遠距臨路段_m"] > thr, (
+            "測資前提：長臂基地的滯洪必須真的偏離，否則本條沒有鑑別力"
+        )
+        assert p["滯洪池_偏離臨路段側面積_m2"] > 0.0
+        留痕 = p.get("滯洪池_偏離臨路段側", "")
+        assert 留痕, "偏離卻沒有留痕——報表上看不出任何異常，正是最忌的失效型態"
+        assert "drainage_outlet" in 留痕 and "人工覆核" in 留痕
+        assert "成因" in 留痕 and "--park-positions" in 留痕, "須給可直接照做的調整"
+        assert "不淘汰" in 留痕
+
+
+def test_滯洪未偏離時不得留痕():
+    """對稱的另一半：留痕若恆為真，它就不是訊號而是雜訊，使用者會學會忽略它。"""
+    rules = load_placement_rules()
+    thr = rules.params.滯洪偏離臨路段側門檻_m
+    for 名稱 in ("方整", "L形"):
+        _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+        for lay in layouts:
+            assert lay.params["滯洪池_最遠距臨路段_m"] <= thr, 名稱
+            assert lay.params["滯洪池_偏離臨路段側面積_m2"] == 0.0
+            assert "滯洪池_偏離臨路段側" not in lay.params, f"{名稱} 未偏離卻留了痕"
+
+
+def test_滯洪優先自靠排水側的街廓切出_不得退而取遠塊():
+    """★ 配置順序：**先試切最靠排水側的街廓，切不動才整塊指派。**
+
+    原本先找「整塊塞得下的」——`ranked` 雖依排水方向排序，但「塞得下」會跳過
+    靠排水側的大塊、挑到遠處的小塊，而且下一輪還會再挑一塊。
+    善化案實測由 8/12 偏離降為 1/12，且滯洪由 2~3 塊收斂成單一塊。
+    """
+    rules = load_placement_rules()
+    thr = rules.params.滯洪偏離臨路段側門檻_m
+    # ★ 只列「靠排水側確實有合格街廓可用」的測資。內凹缺口基地有一個候選
+    #   （L0003）即使先切也離 145 m——那是該形狀的先天限制，不是排序的問題，
+    #   列進來會把兩件事混在一起。它的偏離由上一條的「偏離 ⇔ 留痕」不變式守著。
+    for 名稱 in ("方整", "L形", "大農業介面"):
+        _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+        for lay in layouts:
+            assert lay.params["滯洪池_最遠距臨路段_m"] <= thr, (
+                f"{名稱}/{lay.layout_id} 滯洪離臨路段 "
+                f"{lay.params['滯洪池_最遠距臨路段_m']:.1f} m——配置退而取了遠塊"
+            )
+
+
 def test_滯洪聲明須同時涵蓋區位與面積():
     """★ 只聲明區位是不夠的。滯洪**面積**是「公設目標減去綠帶、道路、公園後的殘額」，
     與 100 年重現期逕流量毫無關係。聲明若只提區位，審查者會誤以為二十二之一已檢核。
@@ -930,6 +1059,12 @@ def test_滯洪聲明須同時涵蓋區位與面積():
     for lay in layouts:
         宣告 = lay.params["滯洪區位聲明"]
         assert "區位" in 宣告 and "非高程" in 宣告, "區位須聲明為規則推定"
+        # ★ 兩個軸不得互相抵銷：`公設方位_是否退回方位預設表` 講的是**方位**有沒有
+        #   走退回值（本案為 False＝實算），聲明講的是**「滯洪配道路側」這條規則
+        #   本身**是推定。同一份 params 裡放兩句看似相反的話，看報表的人只會記住
+        #   前者。聲明必須把兩個軸點名分開。
+        assert "兩個軸" in 宣告 and "公設方位_是否退回方位預設表" in 宣告
+        assert "實際落點" in 宣告, "宣告的意圖與量出來的位置是兩件事，聲明要指路"
         assert "面積" in 宣告 and "殘額" in 宣告, "面積同樣不是計算結果，必須一併聲明"
         assert "二十二之一" in 宣告, "須點名尚未檢核的條次，否則會被誤認已檢核"
 
@@ -1008,7 +1143,7 @@ def test_鄰既有社區側無社區介面時退回街道端頭再退回方位�
     ctx2 = Context(reading=_reading_for(site, community=None))
     layouts2 = generate(site, ctx2, dict(GEN_PARAMS, park_positions=["鄰既有社區"]))
     p = layouts2[0].params
-    assert p["區位含規則推定"] is True, "退回方位預設表時必須標記為規則推定"
+    assert p["公設方位_是否退回方位預設表"] is True, "退回方位預設表時必須標記出來"
     assert any("規則推定" in s for s in p["公設區位依據"])
 
 
@@ -1018,7 +1153,7 @@ def test_判讀有社區介面時區位是實算而非規則推定():
     近社區 = [l for l in layouts if l.params["鄰里公園_位置檔位"] == "鄰既有社區"]
     assert 近社區
     for lay in 近社區:
-        assert lay.params["區位含規則推定"] is False
+        assert lay.params["公設方位_是否退回方位預設表"] is False
         assert not any("規則推定" in s for s in lay.params["公設區位依據"])
 
 
