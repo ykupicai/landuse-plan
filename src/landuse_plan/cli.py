@@ -53,6 +53,15 @@ def main(argv: list[str] | None = None) -> int:
         "撞到「路網無交叉」或道路率偏低時調這個（改小可排出更多分支）",
     )
     ap.add_argument(
+        "--road-orientation",
+        default=None,
+        choices=["正向", "順基地軸"],
+        help="道路方位基準。**預設正向**（使用者 2026-09-01「道路希望為正東西南北向」，"
+        "provenance 為使用者專業判斷級，優先於產線的設計判斷）。"
+        "`順基地軸` 是 06R 的行為（主軸沿出入口的內向法向），保留以供切回與對照；"
+        "切回時在方案 params 與 run_state 留痕，不是安靜切換",
+    )
+    ap.add_argument(
         "--park-positions",
         default=None,
         metavar="鄰既有社區,中央",
@@ -169,6 +178,8 @@ def main(argv: list[str] | None = None) -> int:
         gen_params["park_positions"] = [
             x.strip() for x in args.park_positions.split(",") if x.strip()
         ]
+    if args.road_orientation:
+        gen_params["road_orientation"] = args.road_orientation
     if args.assume_access:
         gen_params["assumed_access"] = args.assume_access
     if args.siting_rules:

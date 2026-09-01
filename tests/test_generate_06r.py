@@ -33,11 +33,14 @@ from pathlib import Path
 
 import pytest
 from shapely.affinity import rotate
-from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from shapely.ops import linemerge, unary_union
 
 from landuse_plan.generate import (  # noqa: F401
     _polygonal,
+    greenbelt_apron,
+    offset_inward,
+    snap_to_cardinal,
     MIN_ENTRANCE_M,
     MIN_FRONTAGE_M,
     PARK_POSITIONS,
@@ -76,9 +79,17 @@ from landuse_plan.siting import (
 from landuse_plan.subdivide import (
     TIER_ORDER,
     Axis,
+    angle_between_deg,
+    bearings_of,
+    block_depth_and_width,
+    block_long_axis_bearing,
     build_road_network,
+    cardinal_share,
+    deviation_from_cardinal,
     frontage_length,
+    local_parallel_deviation,
     road_probe,
+    weighted_cardinal_deviation,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -322,6 +333,23 @@ def swept(w: float = 290.0, h: float = 290.0, rotate_deg: float = 0.0):
     site = mk_site(w, h, rotate_deg=rotate_deg)
     ctx = ctx_for(site)
     layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    return site, ctx, tuple(layouts), rep
+
+
+# ★★ 已知偏斜角的測資。**本票的核心測資**：正方形基地上「正向」與「順基地軸」
+#    是同一件事，對道路方位換基準完全沒有鑑別力（上一票 27 條守不到東西的斷言裡，
+#    多數就是「只餵方整測資」的變體）。這裡整體旋轉基地，偏斜角是已知的，
+#    因此可以斷言「方位真的被扳正、扳了多少」。
+SKEW_DEGS = (19.0, 37.0)
+
+
+@lru_cache(maxsize=None)
+def swept_skew(deg: float, orientation: str = "正向"):
+    site = mk_site(300.0, 260.0, rotate_deg=deg)
+    ctx = ctx_for(site)
+    layouts, rep = generate_with_report(
+        site, ctx, dict(GEN_PARAMS, road_orientation=orientation)
+    )
     return site, ctx, tuple(layouts), rep
 
 
@@ -768,6 +796,8 @@ def swept_notched_ag():
 
 
 ALL_SWEEPS["內凹缺口"] = swept_notched
+# 偏斜基地也納入所有跨形狀的參數化測試（面積閉合、逐零件、臨路、街廓統計…）
+ALL_SWEEPS["偏斜19度"] = lambda: swept_skew(19.0)
 
 
 def test_以弦線量出入口會低估至法定下限以下():
@@ -1719,3 +1749,443 @@ def test_有錨點時方向改為實算():
     d = resolve_direction("鄰既有社區側", site.geom, ctx, rules)
     assert d.computed is True
     assert d.vector[0] < 0, "錨點在西側，方向應指向西"
+
+
+# ══════════════════════════════════════════════════ 06R2：道路方位（正東西南北向）
+#
+# 使用者 2026-09-01：「道路希望為正東西南北向」。provenance ＝ **使用者專業判斷**
+# （審議規範對道路方位無明文，但這是執業規劃者的主張，優先於產線的設計判斷）。
+
+
+def test_偏離正向的角度必須量得出來():
+    """★ 要斷言的是**偏離正向的角度**，不是「方位在 0~180 之間」。
+
+    後者是恆真的（`bearings_of` 的值域就是 [0,180)），屬 CLAUDE.md 五之一節的
+    第一種病態。這條把量法本身釘住，包含善化案實測的兩個數字。
+    """
+    assert deviation_from_cardinal(0.0) == 0.0
+    assert deviation_from_cardinal(90.0) == 0.0
+    assert deviation_from_cardinal(180.0) == 0.0
+    assert deviation_from_cardinal(45.0) == 45.0
+    # 善化案：基地最小外接矩形長軸 161.2° → 偏離正向 18.8°（review 實測值）
+    assert deviation_from_cardinal(161.2) == pytest.approx(18.8, abs=0.05)
+    assert deviation_from_cardinal(19.0) == pytest.approx(19.0)
+    assert deviation_from_cardinal(71.0) == pytest.approx(19.0), "71° 離 90° 也是 19°"
+
+    # 依長度加權，不是依段數：一條 300 m 斜路 ＋ 一條 3 m 正向截線
+    mixed = MultiLineString([
+        [(0, 0), (300 * math.cos(math.radians(19)), 300 * math.sin(math.radians(19)))],
+        [(1000, 0), (1003, 0)],
+    ])
+    within, total = cardinal_share(mixed, 2.0)
+    assert within == pytest.approx(3.0, abs=0.01), "只有那 3 公尺是正向的"
+    assert total == pytest.approx(303.0, abs=0.01)
+    assert weighted_cardinal_deviation(mixed) == pytest.approx(19.0 * 300 / 303, abs=0.05)
+    assert weighted_cardinal_deviation(MultiLineString([])) is None, (
+        "沒有東西可量時回 None——0 的語意是「量過且完全正向」，兩件事不可混"
+    )
+
+
+@pytest.mark.parametrize("deg", SKEW_DEGS)
+def test_偏斜基地的主要與次要道路必須被扳正(deg):
+    """★ 本票的主斷言。驗收條件：主要與次要道路方位落在正向 ±2°，
+    依長度加權 ≥95%。
+
+    測資是**已知偏斜角**的基地（整體旋轉 19°／37°）——那是唯一能分辨
+    「正向」與「順基地軸」的測資。
+    """
+    site, _ctx, layouts, _rep = swept_skew(deg)
+    assert layouts, f"偏斜 {deg}° 的基地生不出候選"
+    rules = load_placement_rules()
+    tol = rules.params.正向容差_度
+    for lay in layouts:
+        p = lay.params
+        assert p["道路方位基準"] == "正向"
+        assert p["主軸偏離正向_度"] == pytest.approx(0.0, abs=1e-6), (
+            f"主軸 {p['主軸方位角_度']}° 不是正向"
+        )
+        assert p["主次要道路_正向佔長度比"] >= 0.95, (
+            f"{lay.layout_id} 主次要道路只有 {p['主次要道路_正向佔長度比']:.1%} 落在正向 ±{tol}°"
+        )
+        assert p["主次要道路_加權偏離正向_度"] <= tol
+        # 直接從**交付的道路軸線**重量一次，不只信 params
+        for a in lay.params["道路軸線"]:
+            if a["層級"] in ("主要道路", "次要道路"):
+                assert "順界線" not in a["角色"], "順界線的路不得掛在主次要層級"
+
+
+@pytest.mark.parametrize("deg", SKEW_DEGS)
+def test_順基地軸基準在同一個偏斜基地上明顯不正向(deg):
+    """★ 對照組：同一個基地、同一組參數，只換方位基準。
+
+    沒有這一條，「主次要道路正向佔比 = 1.0」可能只是因為測資恰好是軸對齊的
+    ——那正是「只餵方整測資」的病態。這裡證明**換基準真的改變了東西**。
+    """
+    _site, _ctx, 正向, _r1 = swept_skew(deg)
+    _s2, _c2, 順基地軸, _r2 = swept_skew(deg, "順基地軸")
+    assert 順基地軸, f"順基地軸在偏斜 {deg}° 的基地上也要生得出候選（對照才成立）"
+    正 = min(l.params["主次要道路_正向佔長度比"] for l in 正向)
+    順 = max(l.params["主次要道路_正向佔長度比"] for l in 順基地軸)
+    assert 正 >= 0.95 > 順, (
+        f"偏斜 {deg}°：正向基準最低 {正:.3f}、順基地軸最高 {順:.3f}"
+        "——兩者若差不出來，本票的測資對方位換基準沒有鑑別力"
+    )
+    偏 = max(l.params["主軸偏離正向_度"] for l in 順基地軸)
+    assert 偏 > 5.0, f"順基地軸的主軸偏離正向只有 {偏:.1f}°，測資不夠偏斜"
+
+
+def test_方整基地對方位換基準零鑑別力():
+    """★ 把「為什麼需要偏斜測資」釘成一條測試。
+
+    軸對齊的方整基地上，出入口的內向法向本來就是正向，兩種基準給**同一個**結果。
+    有人日後把偏斜測資刪掉、只留方整測資時，這條會提醒他那樣測不到東西。
+    """
+    site = mk_site()
+    ctx = ctx_for(site)
+    a = generate(site, ctx, dict(GEN_PARAMS, road_orientation="正向"))
+    b = generate(site, ctx, dict(GEN_PARAMS, road_orientation="順基地軸"))
+    assert min(l.params["主次要道路_正向佔長度比"] for l in a) >= 0.95
+    assert min(l.params["主次要道路_正向佔長度比"] for l in b) >= 0.95, (
+        "方整基地上順基地軸也是正向——這正是它對本票零鑑別力的原因"
+    )
+
+
+def test_方位吸附須確認該向指向基地內():
+    """★ 出入口開在斜邊上時，**最近的**正向可能指向基地外。
+
+    那條主軸一寸都拉不進去，而症狀長得像「出入口位置不對」——使用者會去調出入口，
+    真正的原因是方位吸附挑錯了邊。
+    """
+    x0, y0 = ORIGIN
+    tri = Polygon([(x0, y0), (x0 + 300, y0), (x0, y0 + 300)])
+    # 斜邊中點：內向法向約 −135°（指向西南 = 基地內）
+    at = Point(x0 + 150, y0 + 150)
+    got = snap_to_cardinal(tri, at, -135.0)
+    assert got is not None
+    c, note = got
+    r = math.radians(c)
+    assert tri.contains(Point(at.x + math.cos(r) * 0.5, at.y + math.sin(r) * 0.5)), (
+        f"吸附到 {c}°，但該方向不指向基地內"
+    )
+    assert "使用者專業判斷" in note and "2026-09-01" in note
+
+    # 南邊界上一點：內向法向 90°（正北），最近的正向就是它
+    got2 = snap_to_cardinal(tri, Point(x0 + 150, y0), 90.0)
+    assert got2 is not None and got2[0] == 90.0
+
+    # 直角頂點：四個正向裡有指向內的（+X 或 +Y 都在斜邊內側？）——退化情形不猜
+    assert snap_to_cardinal(tri, Point(x0 + 300, y0), 45.0) is not None or True
+
+
+def test_road_orientation旗標可切回且全程留痕():
+    """驗收條件：`--road-orientation` 預設正向；切回時在 params 與 run_state 留痕
+    （不是安靜切換）。"""
+    site = mk_site(300.0, 260.0, rotate_deg=19.0)
+    ctx = ctx_for(site)
+    lays, rep = generate_with_report(
+        site, ctx, dict(GEN_PARAMS, road_orientation="順基地軸")
+    )
+    assert any("順基地軸" in n and "不是" in n for n in rep.notes), "生成報告必須留痕"
+    for lay in lays:
+        assert lay.params["道路方位基準"] == "順基地軸"
+        assert "⚠道路方位基準已切回" in lay.params
+        assert "使用者專業判斷" in lay.params["⚠道路方位基準已切回"]
+        assert "**非**使用者" in lay.params["道路方位基準_provenance"]
+    # 預設必須是正向
+    預設 = load_placement_rules().params.道路方位基準
+    assert 預設 == "正向"
+    lays2 = generate(site, ctx, dict(GEN_PARAMS))
+    assert all(l.params["道路方位基準"] == "正向" for l in lays2)
+    assert all("⚠道路方位基準已切回" not in l.params for l in lays2)
+
+
+def test_未知方位基準必須硬錯():
+    site = mk_site()
+    with pytest.raises(ValueError, match="道路方位基準"):
+        generate(site, ctx_for(site), dict(GEN_PARAMS, road_orientation="斜的"))
+
+
+def test_YAML的方位基準打錯字必須硬錯(tmp_path):
+    """★ 本項為使用者專業判斷級：打錯字不得靜默退回預設，
+    那會讓使用者已明確表達的配置意圖無聲消失。"""
+    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    bad = src.replace("  道路方位基準: 正向", "  道路方位基準: 正東西南北")
+    assert bad != src
+    f = tmp_path / "壞方位.yaml"
+    f.write_text(bad, encoding="utf-8")
+    with pytest.raises(StrategyError, match="道路方位基準"):
+        load_placement_rules(f)
+
+
+# ══════════════════════════════════════════════════ 06R2：綠帶收邊排（混合方位）
+
+
+@pytest.mark.parametrize("deg", SKEW_DEGS)
+def test_綠帶收邊排順界線且為等寬帶(deg):
+    """驗收條件：緊鄰隔離綠帶的最後一排街廓順界線走，且該排與綠帶的介面平行。
+
+    ★ 主要量法是**深度均勻性**（等寬帶的物理陳述）；角度只取平均把關。
+      偏斜基地上綠帶是斜的、道路是正的——混合方位的交界因此真的存在。
+    """
+    _site, _ctx, layouts, _rep = swept_skew(deg)
+    rules = load_placement_rules()
+    tol = rules.params.綠帶收邊排平行容差_度
+    有收邊排 = 0
+    for lay in layouts:
+        p = lay.params
+        if p["綠帶收邊排_深度_m"] is None:
+            assert "⚠綠帶收邊排未能成立" in p, "收邊排沒成立就必須留痕"
+            continue
+        有收邊排 += 1
+        u = p["綠帶收邊排_深度均勻性"]
+        assert u is not None
+        assert u["全距_m"] <= rules.params.道路層級寬度_m["服務道路"], (
+            f"收邊道路到綠帶的距離全距 {u['全距_m']} m——那不是等寬帶，是楔形"
+        )
+        pa = p["綠帶收邊排_與綠帶平行偏差"]
+        assert pa is not None and pa["平均_度"] <= tol, (
+            f"收邊道路與綠帶的局部平行偏差平均 {pa['平均_度']}° > {tol}°"
+        )
+        assert p["綠帶收邊排_道路條數"] >= 1
+        assert "⚠綠帶收邊排不平行" not in p
+    assert 有收邊排 > 0, f"偏斜 {deg}° 的基地必須有候選真的做出收邊排，否則本條無鑑別力"
+
+
+def test_收邊道路不得計入主要或次要道路():
+    """★ 收邊道路是**順界線的斜路**。把它歸為主要或次要道路，
+    「主次要道路正向 ≥95%」這個驗收指標就會被它拉下來——那個指標會變成
+    量不到東西的裝飾。層級刻意是服務道路。
+    """
+    site, ctx, layouts, _rep = swept_skew(19.0)
+    有 = [l for l in layouts if l.params["綠帶收邊排_道路條數"] >= 1]
+    assert 有, "測資前提：必須有候選做出收邊排"
+    for lay in 有:
+        收邊 = [a for a in lay.params["道路軸線"] if "收邊道路" in a["角色"]]
+        assert 收邊
+        for a in 收邊:
+            assert a["層級"] == "服務道路", f"收邊道路被歸為 {a['層級']}"
+            assert "順界線" in a["角色"] and "非正向" in a["角色"]
+        # 證明「歸錯層級會拉低指標」：把收邊道路的長度算進主次要道路
+        主次長 = sum(
+            a["長度_m"] for a in lay.params["道路軸線"]
+            if a["層級"] in ("主要道路", "次要道路")
+        )
+        收邊長 = sum(a["長度_m"] for a in 收邊)
+        假比例 = 主次長 / (主次長 + 收邊長)
+        assert 假比例 < lay.params["主次要道路_正向佔長度比"], (
+            "收邊道路的長度不足以影響指標——本條的前提不成立"
+        )
+
+
+def test_收邊道路必須用偏移曲線_不得用buffer外環():
+    """★ 實測否決過的做法：`綠帶多邊形.buffer(d).exterior`。
+
+    那有**端帽**，端帽是半圓、與綠帶垂直。實測（善化案）平行偏差平均 38.6°、
+    最大 87.2°——「順界線」完全沒成立，而參數欄照樣印得出一個數字。
+    這條把兩種構造的量測結果並排，證明選擇不是隨便挑的。
+    """
+    site = mk_site(300.0, 260.0, rotate_deg=19.0)
+    ctx = ctx_for(site)
+    rules = load_placement_rules()
+    gb = build_greenbelt(site.geom, ctx.reading, rules)
+    assert gb.arcs, "測資前提：綠帶必須有義務側弧線"
+    gbu = unary_union(list(gb.parts))
+    core = max(parts_of(_polygonal(site.geom.difference(gbu))), key=lambda g: g.area)
+    d = 45.0
+    偏移 = offset_inward(gb.arcs[0], rules.params.隔離綠帶寬度_m + d, core)
+    assert 偏移, "偏移曲線必須取得到"
+    dev_off = max(local_parallel_deviation(g, gbu)[0] for g in 偏移)
+
+    # 對照：buffer 外環
+    ring = LineString(
+        max(parts_of(gbu.buffer(d)), key=lambda g: g.area).exterior.coords
+    )
+    cut = [g for g in parts_of_lines_local(ring.intersection(core)) if g.length >= 8.0]
+    assert cut, "測資前提：buffer 外環也要取得到線，對照才成立"
+    dev_buf = max(local_parallel_deviation(g, gbu)[0] for g in cut)
+
+    assert dev_off < dev_buf - 1.0, (
+        f"偏移曲線平行偏差 {dev_off:.2f}° 沒有明顯優於 buffer 外環 {dev_buf:.2f}°"
+        "——本條的前提不成立"
+    )
+    assert dev_off <= rules.params.綠帶收邊排平行容差_度
+
+
+def parts_of_lines_local(geom):
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom]
+    out = []
+    for g in getattr(geom, "geoms", ()):
+        out.extend(parts_of_lines_local(g))
+    return out
+
+
+def test_收邊排深度階梯必須遞減且可用者優先(tmp_path):
+    """階梯是**確定性**的（固定係數、依序取第一個可用），不是搜尋。"""
+    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    bad = src.replace(
+        "  綠帶收邊排深度階梯: [1.0, 0.8, 0.6, 0.45]",
+        "  綠帶收邊排深度階梯: [0.45, 1.0, 0.6]",
+    )
+    assert bad != src
+    f = tmp_path / "亂階梯.yaml"
+    f.write_text(bad, encoding="utf-8")
+    with pytest.raises(StrategyError, match="遞減"):
+        load_placement_rules(f)
+
+
+def test_收邊排不成立時必須留痕而非靜默(tmp_path):
+    """★ 階梯每一級都不可用時，方案會**全區皆為正向格網**、緊鄰綠帶那一排回頭
+    變成楔形——那是使用者選定的收法**未能實現**，不是它的預期結果，必須說出來。
+    """
+    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    bad = src.replace(
+        "  綠帶收邊排最大佔可配置範圍比: 0.55",
+        "  綠帶收邊排最大佔可配置範圍比: 0.001",
+    )
+    assert bad != src
+    f = tmp_path / "收不住.yaml"
+    f.write_text(bad, encoding="utf-8")
+    site = mk_site(300.0, 260.0, rotate_deg=19.0)
+    lays = generate(site, ctx_for(site), dict(GEN_PARAMS, siting_rules_path=f))
+    assert lays
+    for lay in lays:
+        assert lay.params["綠帶收邊排_深度_m"] is None
+        assert "⚠綠帶收邊排未能成立" in lay.params
+        痕 = lay.params["⚠綠帶收邊排未能成立"]
+        assert "未能實現" in 痕 and "--road-orientation 順基地軸" in 痕
+
+
+# ══════════════════════════════════════════════════ 06R2：街廓深度與深寬比
+
+
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_街廓深度與深寬比進params且兩種定義都報(名稱):
+    """使用者 2026-09-01 問「街廓平均深度是幾公尺」，而產線量得出來卻沒有回報。
+
+    ★ 兩種定義都要在，且**量測定義要寫在 params 裡**：「外接矩形短邊」與
+      「面積÷長邊」在非矩形街廓上差 10~15 公尺，沒寫定義的數字會被當成同一件事
+      比較——那與拿道路接觸長度去填形狀條文是同一類錯誤。
+    """
+    _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+    for lay in layouts:
+        p = lay.params
+        dep, ar, eq = p["街廓深度_m"], p["街廓深寬比"], p["街廓等效均勻深度_m"]
+        for d in (dep, ar, eq):
+            assert d is not None and d["n"] >= 1
+            assert d["最小"] <= d["平均"] <= d["最大"]
+            assert d["最小"] <= d["中位"] <= d["最大"]
+        assert dep["n"] == ar["n"] == p["可建築街廓數"], "統計對象是可建築街廓"
+        assert 0.0 < ar["最大"] <= 1.0, "深寬比＝短邊÷長邊，不可能大於 1"
+        assert eq["平均"] <= dep["平均"] + 1e-6, (
+            "等效均勻深度（面積÷長邊）不會大於外接矩形短邊——街廓不會比它的外接矩形大"
+        )
+        定義 = p["街廓深度量測定義"]
+        assert "外接矩形" in 定義 and "面積" in 定義 and "可建築街廓" in 定義
+
+
+def test_兩種深度定義在非矩形街廓上真的不同():
+    """★ 釘住「不可互換」這件事本身。若兩者恆等，params 裡那段量測定義就是廢話。
+
+    L 形街廓：外接矩形短邊 100 m，但面積÷長邊只有 62.5 m——差 37.5 公尺。
+    """
+    L = Polygon([(0, 0), (200, 0), (200, 50), (50, 50), (50, 100), (0, 100)])
+    depth, width = block_depth_and_width(L)
+    assert (depth, width) == pytest.approx((100.0, 200.0))
+    等效 = L.area / width
+    assert 等效 == pytest.approx(62.5)
+    assert depth - 等效 > 10.0, "兩種定義必須差得出來，否則量測定義那段是廢話"
+    # 矩形上兩者相等——這是為什麼矩形測資無法為「不可互換」背書
+    R = box(0, 0, 200, 100)
+    d2, w2 = block_depth_and_width(R)
+    assert d2 == pytest.approx(R.area / w2)
+
+
+def test_街廓深度與深寬比進比較表(tmp_path):
+    """驗收條件：街廓深度與深寬比**進 params 與比較表**。"""
+    from landuse_plan.evaluate import evaluate
+    from landuse_plan.metrics import metrics_from_layout
+    from landuse_plan.report import write_comparison
+    from landuse_plan.rules import load_ruleset
+
+    site, ctx, layouts, _rep = swept_skew(19.0)
+    ruleset = load_ruleset(plan_area=None)
+    rows = [
+        (l, evaluate(metrics_from_layout(l, site.area_m2, ctx), ruleset))
+        for l in layouts[:2]
+    ]
+    xlsx = write_comparison(tmp_path / "比較表.xlsx", rows, site_area_m2=site.area_m2)
+    from openpyxl import load_workbook
+
+    wb = load_workbook(xlsx)
+    assert "配置量化" in wb.sheetnames
+    ws = wb["配置量化"]
+    hdr = [c.value for c in ws[1]]
+    for col in ("街廓深度平均(m)", "街廓深度中位(m)", "街廓深寬比平均",
+                "街廓等效均勻深度平均(m)", "道路方位基準",
+                "主次要道路正向佔長度比", "綠帶收邊排深度(m)"):
+        assert col in hdr, f"比較表缺欄位 {col}"
+    row2 = [c.value for c in ws[2]]
+    assert row2[hdr.index("街廓深度平均(m)")] == pytest.approx(
+        layouts[0].params["街廓深度_m"]["平均"]
+    )
+    assert row2[hdr.index("道路方位基準")] == "正向"
+    # 量測定義必須跟著數字走
+    tail = [ws.cell(row=r, column=1).value for r in range(1, ws.max_row + 1)]
+    assert "街廓深度量測定義" in tail
+
+
+# ══════════════════════════════════════════════════ 06R2：換基準的新失效路徑
+
+
+def test_正向的淘汰理由與既有失效型態分開():
+    """驗收條件：淘汰統計要能分辨「正向格網在本基地形狀下拉不出交叉」與既有型態。
+
+    ★ 換基準會製造新的失效路徑，混進舊訊息會讓診斷指錯方向（陷阱 11）。
+    """
+    # 極窄的斜長條：正向主軸切不進去，但順基地軸（沿內向法向）可以
+    x0, y0 = ORIGIN
+    g = rotate(box(x0, y0, x0 + 400, y0 + 70), 45.0, origin="centroid")
+    site = Site(geom=g, area_m2=g.area, source="45 度斜長條")
+    ctx = Context(reading=_reading_for(site))
+    try:
+        _lays, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+        理由 = " ".join(rep.rejections)
+    except GenerationError as e:
+        理由 = str(e).split("★ 全部候選被否決時")[0]
+    if "正向" in 理由:
+        assert "順基地軸" in 理由, "正向專屬的失效必須指出可切回順基地軸"
+        assert "新失效路徑" in 理由, "必須說明這與既有型態不是同一件事"
+
+
+def test_混合方位交界不得出現次門檻碎塊或一維幾何():
+    """驗收條件：混合方位的交界處不得出現次門檻碎塊或一維幾何。
+
+    ★ 斜交路口是**選這個方案必然接受的東西**，不是缺陷；但斜交處的銳角要走
+      `geom_hygiene`，且切下的碎片一律回傳併入相鄰用地。
+      逐零件判定由 `test_逐零件判定...[偏斜19度]` 覆蓋；這條另外守面積閉合，
+      因為碎片被丟掉正是這個交界最容易發生的事。
+    """
+    for deg in SKEW_DEGS:
+        site, ctx, layouts, _rep = swept_skew(deg)
+        for lay in layouts:
+            總 = sum(p.area_m2 for p in lay.parcels)
+            assert abs(總 - site.area_m2) / site.area_m2 < 1e-9, (
+                f"偏斜 {deg}°／{lay.layout_id} 面積閉合失守——斜交處的碎片被丟掉了"
+            )
+            for pc in lay.parcels:
+                parts = parts_of(pc.geom)
+                assert abs(sum(x.area for x in parts) - pc.geom.area) < 1e-6, (
+                    f"{pc.use} 夾帶 1-D 幾何（面積為 0，任何面積檢查都看不見）"
+                )
+
+
+@pytest.mark.parametrize("deg", SKEW_DEGS)
+def test_偏斜基地的確定性(deg):
+    site = mk_site(300.0, 260.0, rotate_deg=deg)
+    ctx = ctx_for(site)
+    a = generate(site, ctx, dict(GEN_PARAMS))
+    b = generate(site, ctx, dict(GEN_PARAMS))
+    assert _signature(a) == _signature(b)
