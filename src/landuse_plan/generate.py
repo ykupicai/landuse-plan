@@ -1185,12 +1185,8 @@ def _build_one(
     )
     d_park = _park_direction(site_geom, reading, context, rules, park_position)
 
-    placements: list[tuple[str, float, Direction]] = [
-        ("滯洪池", det_area, d_det),
-        ("公園", park_area, d_park),
-    ]
     pool = sum(b.area for b in kept)
-    if sum(a for _u, a, _d in placements) > pool + _AREA_EPS:
+    if park_area + det_area > pool + _AREA_EPS:
         return (
             f"街廓面積不足以配置公設（需滯洪 {det_area:,.0f} ㎡ ＋ 鄰里公園 "
             f"{park_area:,.0f} ㎡，可用街廓僅 {pool:,.0f} ㎡）"
@@ -1201,7 +1197,58 @@ def _build_one(
     區位依據: list[str] = []
     含規則推定 = False
     超額 = 0.0
-    for use, want, d in placements:
+
+    # ── ⑥ 鄰里公園：**一塊集中**，因此只指派一次
+    #
+    # ★ 實測踩過：沿用「累加到達標為止」的迴圈，公園會被配成兩塊
+    #   （3,996 ㎡ ＋ 294 ㎡）。票要的是「**一塊**集中的鄰里公園，不是三塊散開的
+    #   公設」——而 294 ㎡ 那一塊在 500 公尺服務圈上毫無意義，卻照樣計入
+    #   三十六點分子。「配得出面積」不等於「配得出公園」。
+    #
+    # ★ 面積結算順序刻意是「公園先、滯洪後」，與 YAML `作業順序`（滯洪第 4 步、
+    #   公園第 6 步）不同。那份順序講的是**規劃邏輯**（各配在哪一側，這決定方位）；
+    #   這裡是**面積結算順序**：公園受單塊約束，實得面積不一定等於目標，
+    #   滯洪的殘額必須用公園的**實得**面積算，否則三十四點會短少。
+    #   差異寫進 params 的 `面積結算順序`，不能只有實作知道。
+    d = d_park
+    區位依據.append(f"公園｜{d.basis}")
+    if not d.computed:
+        含規則推定 = True
+    ranked = [b for b in rank_blocks(available, site_geom, d) if eligible(b)]
+    park_geom: BaseGeometry | None = None
+    for blk in ranked[:_MAX_CUT_ATTEMPTS]:
+        if blk.area <= park_area + _AREA_EPS:
+            continue
+        cut = cut_piece(
+            blk, d.vector, park_area,
+            min_width_m=min_width, min_area_m2=min_area, accept=road_frontage_ok,
+        )
+        if cut is None:
+            continue
+        piece, rest, _mode = cut
+        park_geom = piece
+        available.remove(blk)
+        available = sorted_parts_list(available + parts_of(rest))
+        break
+    if park_geom is None:
+        # 切不出來就整塊指派：寧可超額，也不產生兩塊散開的公設。
+        whole = next((b for b in ranked if b.area >= P.鄰里公園最小面積_m2), None)
+        if whole is None:
+            return (
+                "配不出達最小量體的集中鄰里公園"
+                f"（需 ≥{P.鄰里公園最小面積_m2:,.0f} ㎡ 的**單一**街廓或可切塊）"
+            )
+        park_geom = whole
+        available.remove(whole)
+        超額 += max(0.0, whole.area - park_area)
+    assigned.append(("公園", park_geom))
+    park_actual = park_geom.area
+
+    # ── ④ 滯洪：面積為殘額，依公園的**實得**面積重算
+    det_residual = inrange_ratio * site_area - public_now - park_actual
+    det_area = max(det_residual, det_min)
+
+    for use, want, d in (("滯洪池", det_area, d_det),):
         if want <= _AREA_EPS:
             continue
         區位依據.append(f"{use}｜{d.basis}")
@@ -1388,6 +1435,11 @@ def _build_one(
         "鄰里公園_面積_m2": round(sum(g.area for u, g in assigned if u == "公園"), 1),
         "鄰里公園_目標面積_m2": round(park_area, 1),
         "鄰里公園_塊數": sum(1 for u, _g in assigned if u == "公園"),
+        "面積結算順序": (
+            "公園（單塊約束，先結算實得面積）→ 滯洪（殘額 ＝ 範圍內公設目標 − 隔離綠帶 "
+            "− 道路 − 公園**實得**面積）。★ 與 `作業順序` 的第 4／6 步順序不同是刻意的："
+            "那份順序講的是規劃邏輯（各配在哪一側，決定方位），這裡是面積結算順序。"
+        ),
         # ── ⑤／⑦ 街廓與比例
         "街廓數": len(kept),
         "街廓目標面積_m2": block_area,

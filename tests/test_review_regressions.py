@@ -220,7 +220,8 @@ def test_候選集為空時仍顯示Layer2警示(tmp_path):
 
 
 def test_續跑會跳過已完成階段(tmp_path):
-    plan_case("synthetic:100", "案", tmp_path, check_paths=False)
+    plan_case("synthetic:300", "案", tmp_path, check_paths=False,
+              gen_params={"assumed_access": "北"})
     artifact = tmp_path / "artifacts" / "site.json"
     assert artifact.exists(), "中間產物必須落地，否則無法續跑"
 
@@ -229,7 +230,8 @@ def test_續跑會跳過已完成階段(tmp_path):
     d["source"] = "續跑證明"
     artifact.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
 
-    plan_case("synthetic:100", "案", tmp_path, check_paths=False)
+    plan_case("synthetic:300", "案", tmp_path, check_paths=False,
+              gen_params={"assumed_access": "北"})
     assert json.loads(artifact.read_text(encoding="utf-8"))["source"] == "續跑證明", (
         "read_site 應被跳過，中間產物不應被覆寫（初版每次都從頭重跑，"
         "所謂 checkpoint 只是執行紀錄）"
@@ -237,10 +239,12 @@ def test_續跑會跳過已完成階段(tmp_path):
 
 
 def test_輸入變更時捨棄舊checkpoint(tmp_path):
-    plan_case("synthetic:100", "案", tmp_path, check_paths=False)
-    plan_case("synthetic:200", "案", tmp_path, check_paths=False)  # 換基地
+    plan_case("synthetic:300", "案", tmp_path, check_paths=False,
+              gen_params={"assumed_access": "北"})
+    plan_case("synthetic:320", "案", tmp_path, check_paths=False,  # 換基地
+              gen_params={"assumed_access": "北"})
     state = json.loads((tmp_path / "run_state.json").read_text(encoding="utf-8"))
-    assert state["data"]["read_site"]["area_m2"] == pytest.approx(40_000.0), (
+    assert state["data"]["read_site"]["area_m2"] == pytest.approx(102_400.0), (
         "換了輸入卻沿用舊 checkpoint 會拿舊結果配新標題"
     )
 
@@ -277,7 +281,8 @@ def test_未登錄的腳本不得靜默預設系統python():
 
 
 def test_略過路徑檢查必須在狀態檔留痕(tmp_path):
-    plan_case("synthetic:100", "案", tmp_path, check_paths=False)
+    plan_case("synthetic:300", "案", tmp_path, check_paths=False,
+              gen_params={"assumed_access": "北"})
     state = json.loads((tmp_path / "run_state.json").read_text(encoding="utf-8"))
     assert any("skip-path-check" in w for w in state["warnings"]), (
         "略過驗證卻照樣產出看似正常的報表，正是 spec 要防的靜默降級"
