@@ -9,9 +9,18 @@
 
 - **ticket 01／02／04／06 已完成並通過 code-review，全部併入 master。**
 - **ticket 04b（基地周邊條件判讀）已驗證並併入 master**（2026-09-01）。它同時補上十三、十四兩個原本「無人負責」的 Gate 量值。判讀數值由我方實跑覆核，與使用者已確認之事實吻合。
-- **ticket 06R（生成器重寫，判讀驅動）已實作完成，待 code-review**（分支 `ticket-06R`）。交付內容見下方專節。
+- **ticket 06R（生成器重寫，判讀驅動）已通過 code-review 並併入 master**（2026-09-01，`f664372`）。
+  review 驗出一條無聲錯誤（滯洪區位宣告與幾何不符，善化案 8/12），已修並複驗。
+  本帳號獨立實跑覆核：**389 passed / 1 xfailed**、突變 **68/68 RED**、
+  善化 12 候選幾何簽章全不同、偏離與留痕 12/12 一致。交付內容見下方專節。
+- ★ **初版 ticket 06 的骨幹（遞迴切分）已整個退場**，`SWEEP_AXIS_NAMES` /
+  `SWEEP_BLOCK_DEPTH_M` / `plan_cuts` / `axis_options` / `Cut` / `Skeleton` 均已刪除。
+  接手者若在舊文件看到那些名字，那是被否決的模型，不是可調參數。
 - 下一批 frontier：**03**（Layer 2 取嚴，Opus）、**05**（清冊與 DXF adapter，Sonnet）、
-  **07**（既有紋理錨定硬約束，Opus）、**12**（主題圖與 QGZ，Sonnet）。
+  **08**（評分，Sonnet；指標定義須 Opus 先定）、**10**（DXF 輸出，Sonnet）、
+  **11**（農變審核表，Sonnet）、**12**（主題圖與 QGZ，Sonnet）。
+  ⚠ **07**（既有紋理錨定）原列 frontier，06R 已把錨定改為判讀驅動的起點，
+  07 的剩餘範圍是**既有街道端頭串聯**與**二十六點退縮距離量測**，開工前須重新界定。
   ⚠ **08 開工前**須先解決下方「待使用者裁示」兩項；**03 開工前**須先定案跨計畫區處理（S18）。
 - grill-me 流程：grilling ✅ → to-spec ✅ → to-tickets ✅ → implement／code-review 循環中。
 
