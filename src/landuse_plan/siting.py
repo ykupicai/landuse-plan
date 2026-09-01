@@ -43,6 +43,10 @@ DEFAULT_STRATEGY_FILE = REPO_ROOT / "config" / "rules" / "公設配置策略.yam
 # 二十六點的法定下限。YAML 給的隔離綠帶寬度低於此值即硬錯。
 LEGAL_GREENBELT_MIN_WIDTH_M = 10.0
 
+# 道路方位基準的合法值。★ `正向` 為使用者 2026-09-01 的專業判斷；
+#   `順基地軸` 是 06R 的行為（主軸沿出入口的內向法向），保留以供切回與對照。
+ROAD_ORIENTATIONS: tuple[str, ...] = ("正向", "順基地軸")
+
 # 方位名 → 單位向量。「中」為特例：以離基地重心最近者為優先。
 _COMPASS: dict[str, tuple[float, float]] = {
     "北": (0.0, 1.0),
@@ -98,6 +102,11 @@ class PlacementParams:
     鄰里公園最小面積_m2: float
     滯洪設施最小佔基地比例: float
     滯洪偏離臨路段側門檻_m: float
+    道路方位基準: str
+    正向容差_度: float
+    綠帶收邊排平行容差_度: float
+    綠帶收邊排深度階梯: tuple[float, ...]
+    綠帶收邊排最大佔可配置範圍比: float
     公設目標比例: dict[str, float]
     公園綠地目標比例: float
     餘裕: float
@@ -213,7 +222,9 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         "隔離綠帶寬度_m", "隔離綠帶最小可編定面積_m2", "道路層級寬度_m",
         "街廓目標面積_m2", "街廓深度上下限_m", "出入口位置檔位",
         "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例",
-        "滯洪偏離臨路段側門檻_m", "公設目標比例",
+        "滯洪偏離臨路段側門檻_m", "道路方位基準", "正向容差_度",
+        "綠帶收邊排平行容差_度", "綠帶收邊排深度階梯",
+        "綠帶收邊排最大佔可配置範圍比", "公設目標比例",
         "公園綠地目標比例", "餘裕", "道路率合理區間",
     ):
         _require(q, key, "配置參數")
@@ -259,6 +270,20 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
     blocks = tuple(float(x) for x in q["街廓目標面積_m2"])
     if not blocks or any(b <= 0 for b in blocks):
         raise StrategyError(f"街廓目標面積_m2 必須為正，實得 {list(blocks)}")
+    if str(q["道路方位基準"]) not in ROAD_ORIENTATIONS:
+        raise StrategyError(
+            f"道路方位基準 {q['道路方位基準']!r} 不是 {list(ROAD_ORIENTATIONS)} 之一。"
+            "★ 本項為**使用者專業判斷**級（2026-09-01「道路希望為正東西南北向」），"
+            "打錯字不得靜默退回預設——那會讓使用者已明確表達的配置意圖無聲消失。"
+        )
+    ladder = tuple(float(x) for x in q["綠帶收邊排深度階梯"])
+    if not ladder or any(not (0.0 < x <= 1.0) for x in ladder) or list(ladder) != sorted(
+        ladder, reverse=True
+    ):
+        raise StrategyError(
+            f"綠帶收邊排深度階梯必須是 (0, 1] 內遞減的係數序列，實得 {list(ladder)}。"
+            "遞減是**確定性**所需：取第一個可用者，順序變了結果就變了。"
+        )
 
     params = PlacementParams(
         隔離綠帶寬度_m=gb_w,
@@ -271,6 +296,11 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         鄰里公園最小面積_m2=float(q["鄰里公園最小面積_m2"]),
         滯洪設施最小佔基地比例=float(q["滯洪設施最小佔基地比例"]),
         滯洪偏離臨路段側門檻_m=float(q["滯洪偏離臨路段側門檻_m"]),
+        道路方位基準=str(q["道路方位基準"]),
+        正向容差_度=float(q["正向容差_度"]),
+        綠帶收邊排平行容差_度=float(q["綠帶收邊排平行容差_度"]),
+        綠帶收邊排深度階梯=tuple(float(x) for x in q["綠帶收邊排深度階梯"]),
+        綠帶收邊排最大佔可配置範圍比=float(q["綠帶收邊排最大佔可配置範圍比"]),
         公設目標比例={str(k): float(v) for k, v in q["公設目標比例"].items()},
         公園綠地目標比例=float(q["公園綠地目標比例"]),
         餘裕=float(q["餘裕"]),
@@ -401,6 +431,7 @@ __all__ = [
     "StrategyError",
     "Direction",
     "LEGAL_GREENBELT_MIN_WIDTH_M",
+    "ROAD_ORIENTATIONS",
     "load_placement_rules",
     "direction_towards",
     "resolve_direction",

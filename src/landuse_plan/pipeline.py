@@ -306,7 +306,11 @@ def plan_case(
                 f"{first.get('出入口_依據', '')} **輸出不得用於送審。**"
             )
         for lay in layouts:
-            for k in ("道路率超出合理區間", "滯洪池_偏離臨路段側"):
+            for k in (
+                "道路率超出合理區間", "滯洪池_偏離臨路段側",
+                "⚠道路方位基準已切回", "⚠綠帶收邊排未能成立",
+                "⚠綠帶收邊排不平行", "⚠主次要道路未達正向比例",
+            ):
                 msg = lay.params.get(k)
                 if msg:
                     state.warn(f"{lay.layout_id}：{msg}")
@@ -332,6 +336,13 @@ def plan_case(
                         "道路層級佔道路面積比": lay.params.get("道路層級佔道路面積比"),
                         "主要道路長度_m": lay.params.get("主要道路長度_m"),
                         "隔離綠帶_佔基地": lay.params.get("隔離綠帶_佔基地"),
+                        "道路方位基準": lay.params.get("道路方位基準"),
+                        "主次要道路_正向佔長度比": lay.params.get("主次要道路_正向佔長度比"),
+                        "道路邊界_正向佔長度比": lay.params.get("道路邊界_正向佔長度比"),
+                        "綠帶收邊排_深度_m": lay.params.get("綠帶收邊排_深度_m"),
+                        "綠帶收邊排_深度均勻性": lay.params.get("綠帶收邊排_深度均勻性"),
+                        "街廓深度_m": lay.params.get("街廓深度_m"),
+                        "街廓深寬比": lay.params.get("街廓深寬比"),
                         "滯洪池_最遠距臨路段_m": lay.params.get("滯洪池_最遠距臨路段_m"),
                         "滯洪池_偏離臨路段側面積_m2": lay.params.get(
                             "滯洪池_偏離臨路段側面積_m2"

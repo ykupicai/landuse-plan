@@ -156,6 +156,182 @@ def build_road_network(
     )
 
 
+
+# ---------------------------------------------------------------- 方位量測
+#
+# ★ 這一節的存在理由：使用者 2026-09-01 決定「道路希望為正東西南北向」。
+#   那是一個**可驗證的幾何主張**，所以要有量法——而不是在 params 裡宣告一句
+#   「本方案採正向」就算了（同 06R 的滯洪方位：宣告的意圖不是量測的結果）。
+
+
+def bearings_of(geom: BaseGeometry) -> list[tuple[float, float]]:
+    """把線幾何攤成 `(段長, 方位角)`；方位角取 `[0, 180)`（線沒有方向性）。
+
+    ★ 逐段而非整條：一條折線的「方位」不是單一值。整條取端點連線的方位在
+      L 形折線上會給出一個**兩段都不是**的角度。
+    """
+    out: list[tuple[float, float]] = []
+    if geom is None or geom.is_empty:
+        return out
+    lines = []
+    if geom.geom_type == "LineString":
+        lines = [geom]
+    elif geom.geom_type in ("MultiLineString", "GeometryCollection"):
+        lines = [g for g in getattr(geom, "geoms", ()) if g.geom_type == "LineString"]
+    elif geom.geom_type == "LinearRing":
+        lines = [LineString(geom.coords)]
+    elif geom.geom_type == "Polygon":
+        lines = [LineString(geom.exterior.coords)] + [
+            LineString(r.coords) for r in geom.interiors
+        ]
+    elif geom.geom_type == "MultiPolygon":
+        for g in geom.geoms:
+            out.extend(bearings_of(g))
+        return out
+    for ln in lines:
+        cs = list(ln.coords)
+        for (x0, y0), (x1, y1) in zip(cs, cs[1:]):
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1e-9:
+                continue
+            out.append((L, math.degrees(math.atan2(dy, dx)) % 180.0))
+    return out
+
+
+def deviation_from_cardinal(bearing_deg: float) -> float:
+    """方位角偏離最近的正向（0°／90°）多少度。值域 `[0, 45]`。
+
+    ★ 刻意回「偏離量」而不是「是不是正向」：**斷言偏離量才有鑑別力**。
+      斷言「方位落在 0~180 之間」是恆真的（`bearings_of` 的值域就是它），
+      那是 CLAUDE.md 五之一節的第一種病態。
+    """
+    b = bearing_deg % 90.0
+    return min(b, 90.0 - b)
+
+
+def cardinal_share(geom: BaseGeometry, tol_deg: float) -> tuple[float, float]:
+    """回 `(落在正向 ±tol 的長度, 總長度)`——**依長度加權**。
+
+    不依段數加權：一條 300 公尺的斜路與一條 3 公尺的正向街角截線，
+    段數各一，加權後才看得出實情。
+    """
+    segs = bearings_of(geom)
+    total = sum(L for L, _b in segs)
+    within = sum(L for L, b in segs if deviation_from_cardinal(b) <= tol_deg)
+    return within, total
+
+
+def weighted_cardinal_deviation(geom: BaseGeometry) -> float | None:
+    """依長度加權的平均偏離正向角度。空幾何回 None（**不回 0**——0 的語意是
+    「量過且完全正向」，那與「沒有東西可量」是兩件事）。"""
+    segs = bearings_of(geom)
+    total = sum(L for L, _b in segs)
+    if total <= 0:
+        return None
+    return sum(L * deviation_from_cardinal(b) for L, b in segs) / total
+
+
+def angle_between_deg(a_deg: float, b_deg: float) -> float:
+    """兩個無向方位角的夾角，值域 `[0, 90]`。"""
+    d = abs((a_deg - b_deg) % 180.0)
+    return min(d, 180.0 - d)
+
+
+def local_parallel_deviation(
+    line: BaseGeometry, reference: BaseGeometry, *, samples: int = 40
+) -> tuple[float, float] | None:
+    """`line` 相對 `reference` 的**局部**平行偏差，回 `(平均, 最大)` 度。
+
+    ★ 為什麼要局部量：綠帶繞著基地走（善化案義務側佔周長 63.2%），
+      整條的「主要方位」對一個繞圈的幾何毫無意義。平行是**局部**性質：
+      在每個抽樣點取兩者的局部切線比對。
+      同型的錯誤在 ticket 04b 已踩過一次（方位用法向算術平均，跨 0/360 的扇形
+      會算到扇形外，實測差 180°）。
+    """
+    if line is None or line.is_empty or reference is None or reference.is_empty:
+        return None
+    ref = reference
+    if ref.geom_type in ("Polygon", "MultiPolygon"):
+        ref = ref.boundary
+    devs: list[float] = []
+    n = max(4, samples)
+    for i in range(n):
+        t = (i + 0.5) / n
+        p_here = line.interpolate(t, normalized=True)
+        a = _local_bearing(line, line.project(p_here))
+        s = ref.project(p_here)
+        b = _local_bearing(ref, s)
+        if a is None or b is None:
+            continue
+        devs.append(angle_between_deg(a, b))
+    if not devs:
+        return None
+    return sum(devs) / len(devs), max(devs)
+
+
+def _local_bearing(line: BaseGeometry, s: float, *, step_m: float = 2.0) -> float | None:
+    """線在弧長位置 `s` 的局部方位角（`[0, 180)`）。"""
+    try:
+        total = line.length
+    except Exception:  # noqa: BLE001 — MultiLineString 沒有單一參數化
+        return None
+    if total <= 1e-9:
+        return None
+    a = line.interpolate(max(0.0, s - step_m))
+    b = line.interpolate(min(total, s + step_m))
+    dx, dy = b.x - a.x, b.y - a.y
+    if math.hypot(dx, dy) < 1e-9:
+        return None
+    return math.degrees(math.atan2(dy, dx)) % 180.0
+
+
+def block_depth_and_width(poly: Polygon) -> tuple[float, float]:
+    """街廓的 `(深度, 寬度)` ＝ **最小旋轉外接矩形的短邊與長邊**。
+
+    ★ 量測定義要跟著數字走。另一個常見定義是「面積 ÷ 長邊」（等效均勻深度），
+      在非矩形街廓上兩者差 10~15 公尺（善化案實測：外接矩形短邊 58.6 m 平均，
+      面積÷長邊只有 41.7~52.3 m）。沒寫定義的數字會被當成同一件事比較——
+      那與「拿道路接觸長度去填形狀條文」是同一類錯誤。
+      本產線**兩個都報**，各自標明定義。
+    """
+    if poly is None or poly.is_empty:
+        return 0.0, 0.0
+    mrr = poly.minimum_rotated_rectangle
+    if mrr.geom_type != "Polygon":
+        return 0.0, 0.0
+    cs = list(mrr.exterior.coords)[:-1]
+    if len(cs) < 4:
+        return 0.0, 0.0
+    edges = sorted(
+        math.hypot(cs[(i + 1) % len(cs)][0] - cs[i][0], cs[(i + 1) % len(cs)][1] - cs[i][1])
+        for i in range(len(cs))
+    )
+    return edges[0], edges[-1]
+
+
+def block_long_axis_bearing(poly: Polygon) -> float | None:
+    """街廓最小旋轉外接矩形**長邊**的方位角（`[0, 180)`）。"""
+    if poly is None or poly.is_empty:
+        return None
+    mrr = poly.minimum_rotated_rectangle
+    if mrr.geom_type != "Polygon":
+        return None
+    cs = list(mrr.exterior.coords)[:-1]
+    if len(cs) < 4:
+        return None
+    best = None
+    for i in range(len(cs)):
+        (x0, y0), (x1, y1) = cs[i], cs[(i + 1) % len(cs)]
+        L = math.hypot(x1 - x0, y1 - y0)
+        ang = math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0
+        # 邊長相同時取角度較小者——**確定性**所需
+        key = (-round(L, 6), round(ang, 6))
+        if best is None or key < best[0]:
+            best = (key, ang)
+    return best[1] if best else None
+
+
 # ---------------------------------------------------------------- 工作座標系
 
 
@@ -318,4 +494,12 @@ __all__ = [
     "axis_pad",
     "road_probe",
     "frontage_length",
+    "bearings_of",
+    "deviation_from_cardinal",
+    "cardinal_share",
+    "weighted_cardinal_deviation",
+    "angle_between_deg",
+    "local_parallel_deviation",
+    "block_depth_and_width",
+    "block_long_axis_bearing",
 ]

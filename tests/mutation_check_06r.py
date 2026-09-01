@@ -238,7 +238,11 @@ CASES = [
     ("滯洪殘額改用公園的**目標**面積而非實得面積", SRC / "generate.py",
      "    det_residual = inrange_ratio * site_area - public_now - park_actual",
      "    det_residual = inrange_ratio * site_area - public_now - park_area",
-     T + "test_公園實得面積不足時滯洪殘額必須據實重算"),
+     # ★ 指跨形狀那一條而不是「公園實得不足」那條：後者用 2,500 ㎡ 的街廓檔位，
+     #   公園實得恆小於目標，殘額用哪一個都讓公設**超額**（量到的差一樣）。
+     #   跨形狀那條才量得到**短少**方向：實測改壞後公設差落在 −0.0186~+0.0261，
+     #   基準是精確 0.0000。
+     T + "test_公設比例不得低於範圍內目標亦不得大幅超額"),
 
     # ── ⑥ 鄰里公園
     # ★ 忠實還原修法前的行為：舊迴圈遇到「比缺口小的街廓」會整塊拿走再繼續累加，
@@ -355,6 +359,126 @@ CASES = [
      '            _bump(rejections, f"配置與 {seen_layout[sig]} 完全相同")',
      T + "test_重複參數組合的淘汰訊息必須是固定字串"),
 
+    # ══════════════════ 06R2：道路方位（使用者專業判斷級，2026-09-01）
+    ("方位不吸附正向（改用內向法向）", SRC / "generate.py",
+     "        axis_deg, axis_basis = snapped",
+     "        axis_deg, axis_basis = inward, snapped[1]",
+     T + "test_偏斜基地的主要與次要道路必須被扳正[19.0]"),
+    ("方位吸附不確認該向指向基地內（取最近者）", SRC / "generate.py",
+     "        if site_geom.contains(Point(entry.x + math.cos(r) * 0.5, entry.y + math.sin(r) * 0.5)):",
+     "        if True:",
+     T + "test_方位吸附須確認該向指向基地內"),
+    ("正向的失效訊息不指出可切回順基地軸", SRC / "generate.py",
+     "        \"★ 這是**正向基準製造的新失效路徑**，與「內縮後為空」不是同一件事：\"",
+     "        \"（略）\"",
+     T + "test_正向的淘汰理由與既有失效型態分開"),
+    ("切回順基地軸不留痕（params）", SRC / "generate.py",
+     "    if road_orientation != \"正向\":\n        params[\"⚠道路方位基準已切回\"] = (",
+     "    if False:\n        params[\"⚠道路方位基準已切回\"] = (",
+     T + "test_road_orientation旗標可切回且全程留痕"),
+    ("切回順基地軸不留痕（生成報告）", SRC / "generate.py",
+     "    if road_orientation != \"正向\":\n        notes.append(",
+     "    if False:\n        notes.append(",
+     T + "test_road_orientation旗標可切回且全程留痕"),
+    ("YAML 的方位基準不驗證（打錯字靜默退回預設）", SRC / "siting.py",
+     "    if str(q[\"道路方位基準\"]) not in ROAD_ORIENTATIONS:",
+     "    if False:",
+     T + "test_YAML的方位基準打錯字必須硬錯"),
+    ("正向容差放寬到 30 度（形同不檢查）", RULES,
+     "  正向容差_度: 2.0", "  正向容差_度: 30.0",
+     T + "test_偏離正向的角度必須量得出來"),
+    ("正向佔比改依段數加權（一條 300 m 斜路等於一條 3 m 正向截線）", SRC / "subdivide.py",
+     "    total = sum(L for L, _b in segs)\n"
+     "    within = sum(L for L, b in segs if deviation_from_cardinal(b) <= tol_deg)",
+     "    total = float(len(segs))\n"
+     "    within = float(sum(1 for _L, b in segs if deviation_from_cardinal(b) <= tol_deg))",
+     T + "test_偏離正向的角度必須量得出來"),
+    ("偏離正向只看 0 度、不看 90 度", SRC / "subdivide.py",
+     "    b = bearing_deg % 90.0\n    return min(b, 90.0 - b)",
+     "    b = bearing_deg % 180.0\n    return min(b, 180.0 - b)",
+     T + "test_偏離正向的角度必須量得出來"),
+    ("空幾何的加權偏離回 0 而不是 None", SRC / "subdivide.py",
+     "    if total <= 0:\n        return None\n"
+     "    return sum(L * deviation_from_cardinal(b) for L, b in segs) / total",
+     "    if total <= 0:\n        return 0.0\n"
+     "    return sum(L * deviation_from_cardinal(b) for L, b in segs) / total",
+     T + "test_偏離正向的角度必須量得出來"),
+
+    # ══════════════════ 06R2：綠帶收邊排（混合方位）
+    ("收邊道路改用 buffer 外環（端帽與綠帶垂直）", SRC / "generate.py",
+     "            cols.extend(offset_inward(arc, P.隔離綠帶寬度_m + d, core))",
+     "            cols.extend([\n"
+     "                g for g in parts_of_lines(\n"
+     "                    LineString(max(parts_of(gb_union.buffer(d)), key=lambda z: z.area)\n"
+     "                               .exterior.coords).intersection(core)\n"
+     "                ) if g.length >= MIN_FRONTAGE_M\n"
+     "            ])",
+     T + "test_綠帶收邊排順界線且為等寬帶[19.0]"),
+    ("偏移曲線改用 mitre join（折點拉尖角，等寬帶不等寬）", SRC / "generate.py",
+     "            cur = arc.offset_curve(sgn * dist, join_style=1)",
+     "            cur = arc.offset_curve(sgn * dist, join_style=2)",
+     T + "test_折點多的綠帶界線上收邊排仍須為等寬帶"),
+    ("收邊道路歸為次要道路（把順界線的斜路算進正向指標）", SRC / "generate.py",
+     "            line=col, width_m=tiers[\"服務道路\"], tier=\"服務道路\",",
+     "            line=col, width_m=tiers[\"服務道路\"], tier=\"次要道路\",",
+     T + "test_收邊道路不得計入主要或次要道路"),
+    ("收邊排不成立時不留痕", SRC / "generate.py",
+     "    if apron.degraded:\n        params[\"⚠綠帶收邊排未能成立\"] = apron.basis",
+     "    if False:\n        params[\"⚠綠帶收邊排未能成立\"] = apron.basis",
+     T + "test_收邊排不成立時必須留痕而非靜默"),
+    ("深度階梯不檢查遞減（確定性失守）", SRC / "siting.py",
+     "    if not ladder or any(not (0.0 < x <= 1.0) for x in ladder) or list(ladder) != sorted(",
+     "    if False or any(not (0.0 < x <= 1.0) for x in ladder) or list(ladder) == sorted(",
+     T + "test_收邊排深度階梯必須遞減且可用者優先"),
+    ("平行服務道路延進收邊排（與斜的收邊道路夾出楔形）", SRC / "generate.py",
+     "                grid_w if not grid_w.is_empty else core_w,",
+     "                core_w,",
+     T + "test_平行服務道路不得延進綠帶收邊排"),
+
+    # ══════════════════ 06R2：街廓深度與深寬比
+    ("深度與寬度取反（深寬比會 >1）", SRC / "subdivide.py",
+     "    return edges[0], edges[-1]",
+     "    return edges[-1], edges[0]",
+     T + "test_街廓深度與深寬比進params且兩種定義都報[方整]"),
+    ("街廓深度改用「面積÷長邊」（兩種定義混用）", SRC / "generate.py",
+     "    深度 = sorted(d for d, _w in 深度資料 if d > 0)",
+     "    深度 = sorted(round(b.area / w, 1) for b, (_d, w) in zip(buildable, 深度資料) if w > 1e-9)",
+     T + "test_街廓深度與深寬比進params且兩種定義都報[方整]"),
+    ("量測定義不寫進 params", SRC / "generate.py",
+     "            \"★ 兩種定義都報，數字不可互換：\"",
+     "            \"（略）\"",
+     T + "test_街廓深度與深寬比進params且兩種定義都報[方整]"),
+    ("深度統計對象改為全部路網街廓（不是可建築街廓）", SRC / "generate.py",
+     "    深度資料 = [block_depth_and_width(b) for b in buildable]",
+     "    深度資料 = [block_depth_and_width(b) for b in kept]",
+     T + "test_街廓深度與深寬比進params且兩種定義都報[方整]"),
+    ("比較表不加配置量化表", SRC / "report.py",
+     "    quant = wb.create_sheet(\"配置量化\")",
+     "    quant = wb.create_sheet(\"其他\")",
+     T + "test_街廓深度與深寬比進比較表"),
+    ("比較表的深度欄位改成等效均勻深度（張冠李戴）", SRC / "report.py",
+     "                _g(dep, \"平均\"), _g(dep, \"中位\"), _g(dep, \"最小\"), _g(dep, \"最大\"),",
+     "                _g(eq, \"平均\"), _g(eq, \"中位\"), _g(eq, \"最小\"), _g(eq, \"最大\"),",
+     T + "test_街廓深度與深寬比進比較表"),
+
+    # ══════════════════ 06R2：連帶修掉的兩個錯
+    ("分支間距改回用正向格網區的深度（收邊排裡出現未切開的大片）", SRC / "generate.py",
+     "    core_depth = max(0.0, maxy) + max(0.0, -miny)\n"
+     "    core_rows = max(1, math.ceil(core_depth / P.街廓深度上限_m))\n"
+     "    b_ref = core_depth / core_rows",
+     "    b_ref = (depth_pos + depth_neg) / max(1, rows)",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[L形]"),
+    ("公園整塊指派改回「取排序第一塊」（三十六點短少）", SRC / "generate.py",
+     "        whole = max(\n"
+     "            cands, key=lambda b: (round(b.area, 6), round(b.bounds[0], 6))\n"
+     "        ) if cands else None",
+     "        whole = cands[0] if cands else None",
+     T + "test_鄰里公園整塊指派時必須取可選的最大塊"),
+    ("三十六點短少不留痕", SRC / "generate.py",
+     "    if 公園綠地面積 < (P.公園綠地目標比例 + P.餘裕) * site_area - 1.0:",
+     "    if False:",
+     T + "test_公園綠地達三十六點目標且不得大幅超額"),
+
 ]
 
 # ★★ 以下機制**無法以測試釘住**，逐條記錄理由。留一個恆綠的 case 在上面，
@@ -368,6 +492,7 @@ CASES = [
 # | `net.parts > 1` 與 `net.primary_parts > 1` 兩道 return | **剪枝步驟（`_prune_disconnected`）之後這兩個條件已不可達**——它們是 backstop。量測本身有測試守著（`test_主要道路自身不連續會被回報`、`test_軸線路網的連通性以零件數判定`，突變皆轉紅）。 |
 # | 出入口**淘汰檢查**那一行的探針 | 直接取交集在該處是**高估**（幻影），高估不會觸發淘汰，因此觀察不到差異。交付值那一行有測試釘住（本表 case「交付的出入口接觸長度直接取交集」）。 |
 # | 交付前的 `_polygonal(g)` | `cut_piece` 已先正規化成純面幾何，這一道是縱深防禦，現行路徑上取不到 1-D 殘渣。 |
+# | `offset_inward` 的「哪一側是內側」判斷 | 函式本身有 `sgn` 迴圈：錯側取不到落在 core 內的線時會自動改另一側，因此固定取一側**多半無害**。只有在「錯側的偏移曲線仍與 core 有可觀交集」的凹形界線上才有差別，尚未構造出能穩定重現的測資。 |
 # | 取塊剩餘零件回收進 `available` | 面積閉合由「道路最後推導」保證（該機制有 case 守著），不回收只是品質損失（那些碎塊少了成為公設或住宅區的機會），量不到。 |
 
 

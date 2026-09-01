@@ -164,6 +164,68 @@ def write_comparison(
     # ★ 這張表存在的理由，就是讓這些條文**不被寫進 Gate 逐項表**。
     #   程序要件與論述要求沒有可比較的量值，塞進 Gate 只會永遠顯示「無法判定」；
     #   使用者很快會學會忽略那個顏色，真正未量測的可計算條文就跟著被忽略。
+    # ── 配置量化（06R2 新增）
+    #
+    # ★ 使用者 2026-09-01 問「街廓平均深度是幾公尺」，而產線**量得出來但沒有回報**
+    #   ——06R 把街廓從「目標深度」改成「目標面積」，深度因此變成沒人管的衍生量。
+    #   他會問它，就表示它是判斷配置好壞的指標，那它就該在交付物上。
+    # ★ 深度**兩種定義都印**，並在表頭指向 params 的量測定義欄：
+    #   「外接矩形短邊」與「面積÷長邊」在非矩形街廓上差 10~15 公尺，
+    #   沒寫定義的數字會被當成同一件事比較。
+    quant = wb.create_sheet("配置量化")
+    quant.append(
+        [
+            "方案", "掃描組合", "道路方位基準",
+            "主次要道路正向佔長度比", "道路面邊界正向佔長度比", "主軸偏離正向(度)",
+            "道路率", "道路面積(㎡)",
+            "街廓數", "街廓平均面積(㎡)", "街廓面積最小(㎡)", "街廓面積最大(㎡)",
+            "街廓深度平均(m)", "街廓深度中位(m)", "街廓深度最小(m)", "街廓深度最大(m)",
+            "街廓深寬比平均", "街廓深寬比最小", "街廓深寬比最大",
+            "街廓等效均勻深度平均(m)",
+            "綠帶收邊排深度(m)", "收邊排深度全距(m)", "收邊排佔基地",
+            "隔離綠帶佔基地", "公園綠地比例", "範圍內公設比例",
+            "滯洪最遠距臨路段(m)", "警示",
+        ]
+    )
+    for c in quant[1]:
+        c.font = Font(bold=True)
+
+    def _g(d: dict | None, k: str):
+        return None if not isinstance(d, dict) else d.get(k)
+
+    for layout, _ev in rows:
+        q = layout.params
+        dep, ar, eq = q.get("街廓深度_m"), q.get("街廓深寬比"), q.get("街廓等效均勻深度_m")
+        rng = q.get("街廓面積區間_m2") or [None, None]
+        u = q.get("綠帶收邊排_深度均勻性")
+        warn = "；".join(
+            str(v) for k, v in q.items()
+            if isinstance(k, str) and k.startswith("⚠")
+        )
+        quant.append(
+            [
+                layout.layout_id, q.get("掃描組合"), q.get("道路方位基準"),
+                q.get("主次要道路_正向佔長度比"), q.get("道路邊界_正向佔長度比"),
+                q.get("主軸偏離正向_度"),
+                q.get("道路率"), q.get("道路面積_m2"),
+                q.get("街廓數"), q.get("街廓平均面積_m2"), rng[0], rng[1],
+                _g(dep, "平均"), _g(dep, "中位"), _g(dep, "最小"), _g(dep, "最大"),
+                _g(ar, "平均"), _g(ar, "最小"), _g(ar, "最大"),
+                _g(eq, "平均"),
+                q.get("綠帶收邊排_深度_m"), _g(u, "全距_m"), q.get("綠帶收邊排_佔基地"),
+                q.get("隔離綠帶_佔基地"), q.get("公園綠地廣場兒童遊樂場比例"),
+                q.get("公設實際比例_範圍內"),
+                q.get("滯洪池_最遠距臨路段_m"),
+                warn[:400],
+            ]
+        )
+    if rows:
+        定義 = rows[0][0].params.get("街廓深度量測定義")
+        if 定義:
+            quant.append([])
+            quant.append(["街廓深度量測定義", 定義])
+            quant.cell(row=quant.max_row, column=1).font = Font(bold=True)
+
     todo = wb.create_sheet("待人工確認")
     todo.append(["條號", "項目", "級別", "為什麼不可計算／注意事項", "來源", "查證"])
     for c in todo[1]:
