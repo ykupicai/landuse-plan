@@ -73,12 +73,13 @@ from shapely import make_valid
 from shapely.affinity import rotate
 from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import linemerge, substring, unary_union
+from shapely.ops import linemerge, nearest_points, substring, unary_union
 
 from .geom_hygiene import clean_blocks, has_min_width, parts_of, sorted_parts_list
 from .metrics import PARK_GREEN_USES, PUBLIC_FACILITY_USES, UTILITY_FACILITY_USES
 from .seams import Context, Frontage, Layout, Parcel, Site, SiteReading
 from .siting import (
+    ROAD_ORIENTATIONS,
     Direction,
     PlacementRules,
     direction_towards,
@@ -89,12 +90,19 @@ from .siting import (
 from .subdivide import (
     TIER_ORDER,
     Axis,
+    angle_between_deg,
     axis_pad,
+    block_depth_and_width,
+    block_long_axis_bearing,
     build_road_network,
+    cardinal_share,
     clip_line_component,
+    deviation_from_cardinal,
     frontage_length,
     inward_normal_math_deg,
+    local_parallel_deviation,
     road_probe,
+    weighted_cardinal_deviation,
     work_frame,
 )
 
@@ -522,6 +530,10 @@ def resolve_access(site: Site, context: Context | None, params: dict) -> Access:
 @dataclass(frozen=True)
 class Greenbelt:
     parts: tuple[Polygon, ...]
+    # 義務側的**邊界弧線**。★ 06R2 需要它來構造收邊道路：收邊道路是這些弧線向內
+    #   偏移（綠帶寬度 ＋ 收邊排深度）的**偏移曲線**，不是綠帶多邊形 buffer 的外環
+    #   ——後者帶端帽（cap），端帽是半圓，與綠帶垂直，會讓「平行偏差」量到 87°。
+    arcs: tuple[LineString, ...]
     area_m2: float
     obliged_length_m: float
     min_inward_width_m: float | None
@@ -550,7 +562,7 @@ def build_greenbelt(
     notes: list[str] = []
     if reading is None or not reading.greenbelt_frontages:
         return Greenbelt(
-            parts=(), area_m2=0.0, obliged_length_m=0.0, min_inward_width_m=None,
+            parts=(), arcs=(), area_m2=0.0, obliged_length_m=0.0, min_inward_width_m=None,
             uncovered_samples=0, total_samples=0,
             basis=(
                 "本案無毗鄰農業區之邊界段（判讀 `greenbelt_frontages` 為空），"
@@ -581,7 +593,7 @@ def build_greenbelt(
         )
     if not lines:
         return Greenbelt(
-            parts=(), area_m2=0.0,
+            parts=(), arcs=(), area_m2=0.0,
             obliged_length_m=sum(f.length_m for f in reading.greenbelt_frontages),
             min_inward_width_m=None, uncovered_samples=0, total_samples=0,
             basis=(
@@ -659,6 +671,7 @@ def build_greenbelt(
         )
     return Greenbelt(
         parts=tuple(keep),
+        arcs=tuple(lines),
         area_m2=gb_union.area,
         obliged_length_m=obliged_len,
         min_inward_width_m=round(min(widths), 2) if widths else None,
@@ -679,30 +692,256 @@ class AxisPlan:
     detail: dict
 
 
+def snap_to_cardinal(
+    site_geom: BaseGeometry, entry: Point, inward_deg: float
+) -> tuple[float, str] | None:
+    """把出入口的內向法向**就近吸附到正向**，並確認該向確實指向基地內。
+
+    回 `(正向角度, 依據字串)`；四個正向都不指向基地內時回 None。
+
+    ★ 為什麼要「確認指向基地內」而不是單純取最近者：出入口開在斜邊上時，
+      最近的正向可能指到基地外——那條主軸一寸都拉不進去，而 `clip_line_component`
+      會回一段長度趨近零的線，症狀是「出入口位置拉不出主要道路」，
+      使用者會去調出入口位置，而真正的原因是方位吸附挑錯了邊。
+      依序試四個正向、取第一個確實朝內的，比較誠實也比較有用。
+    """
+    order = sorted(
+        (0.0, 90.0, 180.0, 270.0),
+        key=lambda c: (round(abs(((inward_deg - c + 180.0) % 360.0) - 180.0), 6), c),
+    )
+    for c in order:
+        r = math.radians(c)
+        if site_geom.contains(Point(entry.x + math.cos(r) * 0.5, entry.y + math.sin(r) * 0.5)):
+            dev = abs(((inward_deg - c + 180.0) % 360.0) - 180.0)
+            note = (
+                f"主軸取正向 {c:g}°（{_CARDINAL_NAME[c]}）："
+                f"出入口內向法向為 {inward_deg:.1f}°，就近吸附後轉了 {dev:.1f}°。"
+                "依 `公設配置策略.yaml` 作業順序第 3 步的 `方位基準`"
+                "（**使用者專業判斷**級，2026-09-01「道路希望為正東西南北向」）。"
+            )
+            if c != order[0]:
+                note += (
+                    f"★ 最近的正向 {order[0]:g}° 不指向基地內（出入口位於斜邊），"
+                    "已改取下一個朝內的正向。"
+                )
+            return c, note
+    return None
+
+
+_CARDINAL_NAME = {0.0: "正東", 90.0: "正北", 180.0: "正西", 270.0: "正南"}
+
+
+@dataclass(frozen=True)
+class Apron:
+    """綠帶收邊排：緊鄰隔離綠帶、**順界線走**的那一排。
+
+    `grid_zone` 是扣掉收邊排之後的正向格網區；`collectors` 是平行於綠帶內緣的
+    收邊道路（層級為服務道路——它刻意**不算**主要或次要道路，因為驗收條件
+    「主要與次要道路落在正向 ±2°」只涵蓋那兩層，把一條順界線的斜路塞進去
+    會讓那個比例失真）。
+    """
+
+    grid_zone: BaseGeometry
+    collectors: tuple[LineString, ...]
+    depth_m: float | None
+    basis: str
+    degraded: bool = False
+
+
+def offset_inward(
+    arc: LineString, dist: float, core: BaseGeometry
+) -> list[LineString]:
+    """把義務側弧線向**基地內側**偏移 `dist`，回裁進 `core` 的線段。
+
+    ★ 用偏移曲線而不是 `多邊形.buffer(d).exterior`：後者帶**端帽**，端帽是半圓，
+      與綠帶垂直。實測（合成基地）：拿 buffer 外環當收邊道路，與綠帶的局部平行
+      偏差平均 38.6°、最大 87.2°——「順界線」完全沒有成立，而參數欄還是照樣印得出
+      一個數字。偏移曲線沒有端帽。
+
+    ★ 哪一側是內側**不猜**：兩側都算，取中點落在 `core` 內的那一條。
+      偏移曲線的正負向取決於線的走向，而弧線的走向來自判讀的取樣順序——
+      那不是可以假設的東西（同 ticket 04b 的教訓：`box()` 的環是逆時針、
+      部分 shp 是順時針）。
+    """
+    out: list[LineString] = []
+    for sgn in (1.0, -1.0):
+        try:
+            cur = arc.offset_curve(sgn * dist, join_style=1)
+        except Exception:  # noqa: BLE001 — 自交等退化情形視為此側不可用
+            continue
+        segs = parts_of_lines(cur)
+        if not segs:
+            continue
+        mid = max(segs, key=lambda g: g.length).interpolate(0.5, normalized=True)
+        if not core.buffer(1.0).contains(mid):
+            continue
+        for g in parts_of_lines(cur.intersection(core)):
+            if g.length >= MIN_FRONTAGE_M:
+                out.append(g)
+        if out:
+            return out
+    return out
+
+
+def greenbelt_apron(
+    core: BaseGeometry, gb: Greenbelt, block_area: float, rules: PlacementRules
+) -> Apron:
+    """在綠帶內緣向內偏移一個街廓深度處設一條平行於綠帶的收邊道路。
+
+    深度依 YAML 的 `綠帶收邊排深度階梯` 逐級遞減，取**第一個仍留下可用正向格網區**
+    （面積 ≥ 2 倍街廓目標面積）者。
+
+    ★ 為什麼需要階梯：善化案的綠帶義務側佔周長 63.2%，綠帶是繞著基地的一圈，
+      收邊排因此也是一圈——深度 99 公尺時正向格網區只剩 12,282 ㎡（core 的 16%），
+      格網無事可做。固定深度在這種基地上會直接把正向格網擠掉。
+      階梯是確定性的（固定係數、依序取第一個可用），不是搜尋。
+    """
+    P = rules.params
+    w = P.道路層級寬度_m["服務道路"]
+    gb_union = unary_union(list(gb.parts)) if gb.parts else Polygon()
+    if gb_union.is_empty or not gb.arcs:
+        return Apron(
+            grid_zone=core, collectors=(), depth_m=None,
+            basis="本案無隔離綠帶義務側，無收邊排；全區皆為正向格網。",
+        )
+    b0 = min(
+        max(math.sqrt(block_area * _BLOCK_SHAPE_FACTOR), P.街廓深度下限_m),
+        P.街廓深度上限_m,
+    )
+    tried: list[str] = []
+    for f in P.綠帶收邊排深度階梯:
+        d = b0 * f
+        gz = _polygonal(core.difference(gb_union.buffer(d + w / 2.0)))
+        parts = sorted_parts_list(parts_of(gz))
+        if not parts:
+            tried.append(f"{d:.0f} m→格網區為空")
+            continue
+        main = max(parts, key=lambda pp: (round(pp.area, 6), round(pp.bounds[0], 6)))
+        tried.append(f"{d:.0f} m→格網區 {main.area:,.0f} ㎡")
+        if main.area < 2.0 * block_area:
+            continue
+        if (core.area - main.area) / max(core.area, 1e-9) > P.綠帶收邊排最大佔可配置範圍比:
+            tried.append(
+                f"{d:.0f} m→收邊排佔 {(core.area - main.area) / core.area:.0%}"
+                f" > 上限 {P.綠帶收邊排最大佔可配置範圍比:.0%}"
+            )
+            continue
+        cols: list[LineString] = []
+        for arc in gb.arcs:
+            cols.extend(offset_inward(arc, P.隔離綠帶寬度_m + d, core))
+        if not cols:
+            tried.append(f"{d:.0f} m→取不到收邊道路線")
+            continue
+        return Apron(
+            grid_zone=main,
+            collectors=tuple(sorted(cols, key=lambda g: (-round(g.length, 6), round(g.bounds[0], 6)))),
+            depth_m=round(d, 1),
+            basis=(
+                f"綠帶收邊排深度 {d:,.1f} m（＝街廓目標深度 {b0:,.1f} m × "
+                f"階梯係數 {f:g}）：於綠帶內緣向內偏移該距離設一條**平行於綠帶內緣**的"
+                f"收邊道路（{len(cols)} 條，層級服務道路），該排街廓因此夾在綠帶與收邊"
+                "道路之間，兩側介面都與界線平行，不會變成楔形。"
+                f"依 `公設配置策略.yaml` 作業順序第 5 步的 `混合方位`"
+                "（**使用者專業判斷**級，2026-09-01）。"
+                f"（階梯嘗試：{'；'.join(tried)}）"
+            ),
+        )
+    return Apron(
+        grid_zone=core, collectors=(), depth_m=None,
+        basis=(
+            "⚠⚠ **收邊排無法成立**：階梯上每一級深度都留不下可用的正向格網區"
+            f"（需 ≥ 2×街廓目標面積 ＝ {2 * block_area:,.0f} ㎡）。"
+            f"（階梯嘗試：{'；'.join(tried)}）"
+            "★ 本方案因此**全區皆為正向格網**，緊鄰綠帶那一排會是楔形、"
+            "角落可能出現三角畸零地——這是使用者選定的混合方位收法**未能實現**，"
+            "不是它的預期結果。須人工覆核，或改小街廓目標面積、"
+            "或以 `--road-orientation 順基地軸` 切回順基地軸配置。"
+        ),
+        degraded=True,
+    )
+
+
+def _local_bearing_at(line: BaseGeometry, at: Point, *, step_m: float = 3.0) -> float | None:
+    """線在最靠近 `at` 之處的局部方位角（`[0, 180)`）。
+
+    ★ 綠帶繞著基地走，整條的「主要方位」對繞圈幾何毫無意義——平行是**局部**性質。
+      同 ticket 04b 的教訓（方位不可用法向算術平均）。
+    """
+    cands = parts_of_lines(line) or [line]
+    best = min(cands, key=lambda g: g.distance(at))
+    total = best.length
+    if total <= 1e-9:
+        return None
+    ss = best.project(at)
+    a = best.interpolate(max(0.0, ss - step_m))
+    b = best.interpolate(min(total, ss + step_m))
+    dx, dy = b.x - a.x, b.y - a.y
+    if math.hypot(dx, dy) < 1e-9:
+        return None
+    return math.degrees(math.atan2(dy, dx)) % 180.0
+
+
+def parts_of_lines(geom: BaseGeometry) -> list[LineString]:
+    """把線幾何攤成 LineString 清單（丟掉點與面殘渣）。"""
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom]
+    out: list[LineString] = []
+    for g in getattr(geom, "geoms", ()):
+        out.extend(parts_of_lines(g))
+    return out
+
+
 def _plan_axes_spine(
-    core: BaseGeometry, entry: Point, inward_deg: float, block_area: float, rules: PlacementRules
+    core: BaseGeometry, entry: Point, axis_deg: float, block_area: float,
+    rules: PlacementRules, *, apron: Apron, orientation: str,
 ) -> AxisPlan | str:
-    """單一脊線：主軸自出入口沿內向法向進入，次要分支垂直於它，必要時加服務道路。
+    """單一脊線：主軸自出入口進入，次要分支垂直於它，必要時加服務道路。
 
     ★ 層級由**角色**決定：主軸是「自出入口進入的那一條」，不是「切得最早的那一刀」。
       初版按遞迴深度給寬度，第一刀最寬而第一刀是橫貫基地的最長一刀，
       結果寬 ≥20 m 者只佔道路面積 0.1%——層級實際上沒有形成。
+
+    ★ 06R2：`axis_deg` 在 `正向` 基準下是**吸附後的正向**（0/90/180/270），
+      因此工作座標系的 +X 與 +Y 都是正向，主軸、次要分支、平行服務道路
+      全部落在正向上。`順基地軸` 基準下它是出入口的內向法向（06R 的行為）。
+
+    ★ 三種軸線的裁切範圍**刻意不同**：
+      主軸與次要分支裁到 `core`（主軸要接得到出入口、分支要把收邊排也切開），
+      **平行服務道路只裁到 `apron.grid_zone`**——它們若延進收邊排，
+      就會與順界線的收邊道路夾出一片一片的細長楔形，那正是混合方位要避免的東西。
     """
     P = rules.params
     tiers = P.道路層級寬度_m
     pad = axis_pad()
-    to_work, to_world = work_frame(entry, inward_deg)
+    to_work, to_world = work_frame(entry, axis_deg)
     core_w = to_work(core)
     if core_w.is_empty:
         return "可配置範圍為空（隔離綠帶扣除後無剩餘）"
+    grid_w = to_work(apron.grid_zone)
     minx, miny, maxx, maxy = core_w.bounds
 
     spine_full = LineString([(minx - pad, 0.0), (maxx + pad, 0.0)])
     spine = clip_line_component(spine_full, core_w, Point(0.0, 0.0))
     if spine is None or spine.length < MIN_SPINE_LEN_M:
         got = 0.0 if spine is None else spine.length
+        base = (
+            f"（方位基準 {orientation}，主軸 {axis_deg:g}°）"
+            if orientation == "正向"
+            else "（方位基準 順基地軸，主軸沿出入口內向法向）"
+        )
+        if orientation == "正向":
+            return (
+                f"正向主軸拉不進基地{base}：自出入口沿正向的主軸在可配置範圍內只有 "
+                f"{got:,.0f} m < {MIN_SPINE_LEN_M:g} m。"
+                "★ 這是**換方位基準製造的新失效路徑**，與「出入口位置拉不出主要道路」"
+                "不是同一件事：出入口位置可能沒問題，是正向在這個基地形狀上切不進去。"
+                "可照做的調整：換 `--entry-positions`，或 "
+                "`--road-orientation 順基地軸` 切回順基地軸"
+            )
         return (
-            f"出入口位置拉不出主要道路（自出入口沿內向法向的主軸在可配置範圍內只有 "
+            f"出入口位置拉不出主要道路{base}：主軸在可配置範圍內只有 "
             f"{got:,.0f} m < {MIN_SPINE_LEN_M:g} m）：**該調的是出入口位置檔位，"
             "不是基地界線**"
         )
@@ -718,8 +957,13 @@ def _plan_axes_spine(
     #   （5.1 公頃），而 params 的平均值 1.36 公頃看起來還在合理區間裡。
     #   **平均數會把一塊 5 公頃的未切分區藏起來**，所以 params 同時報
     #   `街廓面積區間_m2`。
-    depth_pos, depth_neg = max(0.0, maxy), max(0.0, -miny)
-    span_x = maxx - minx
+    # 平行服務道路的佈設範圍是**正向格網區**，不是整個 core。
+    if grid_w.is_empty:
+        gminx, gminy, gmaxx, gmaxy = minx, miny, maxx, maxy
+    else:
+        gminx, gminy, gmaxx, gmaxy = grid_w.bounds
+    depth_pos, depth_neg = max(0.0, gmaxy), max(0.0, -gminy)
+    span_x = maxx - minx  # 次要分支要覆蓋整個 core（含收邊排）
 
     axes: list[Axis] = []
     axes.append(
@@ -738,15 +982,16 @@ def _plan_axes_spine(
         for k in range(1, n):
             y = sign * depth * k / n
             ln = clip_line_component(
-                LineString([(minx - pad, y), (maxx + pad, y)]), core_w,
-                Point((minx + maxx) / 2.0, y),
+                LineString([(gminx - pad, y), (gmaxx + pad, y)]),
+                grid_w if not grid_w.is_empty else core_w,
+                Point((gminx + gmaxx) / 2.0, y),
             )
             if ln is None or ln.length < MIN_FRONTAGE_M:
                 continue
             axes.append(
                 Axis(
                     line=to_world(ln), width_m=tiers["服務道路"], tier="服務道路",
-                    role=f"與主軸平行之服務道路（距主軸 {abs(y):,.0f} m）",
+                    role=f"與主軸平行之服務道路（距主軸 {abs(y):,.0f} m，僅佈於正向格網區）",
                 )
             )
     b_ref = (depth_pos + depth_neg) / max(1, rows)
@@ -779,40 +1024,61 @@ def _plan_axes_spine(
                 role=f"自主軸分支之次要道路 {i}/{m - 1}",
             )
         )
+    axes.extend(_collector_axes(apron, tiers))
     orientations = 1 + (1 if n_rib else 0)
     return AxisPlan(
         axes=tuple(axes),
         orientations=orientations,
         detail={
+            "主軸方位角_度": round(axis_deg % 180.0, 4),
             "主軸長度_m": round(L, 1),
             "可配置範圍_沿主軸長度_m": round(span_x, 1),
-            "主軸兩側深度_m": [round(depth_pos, 1), round(depth_neg, 1)],
+            "正向格網區_兩側深度_m": [round(depth_pos, 1), round(depth_neg, 1)],
             "街廓列數": rows,
             "街廓參考深度_m": round(b_ref, 1),
             "次要道路間距_m": round(a, 1),
             "次要道路條數": n_rib,
+            "收邊道路條數": len(apron.collectors),
         },
     )
 
 
 def _plan_axes_loop(
-    core: BaseGeometry, entry: Point, inward_deg: float, block_area: float, rules: PlacementRules
+    core: BaseGeometry, entry: Point, axis_deg: float, block_area: float,
+    rules: PlacementRules, *, apron: Apron, orientation: str,
 ) -> AxisPlan | str:
-    """環路：主要道路自出入口進入後成環（沿可配置範圍內縮 `b` 的環線），
-    外圈以放射次要道路切出街廓，內圈容納集中公設。"""
+    """環路：主要道路自出入口進入後成環。
+
+    ★ 06R2：`正向` 基準下環路改為**軸對齊矩形環**（四邊全部正向），
+      內嵌於正向格網區；`順基地軸` 基準維持 06R 的作法（沿可配置範圍內縮的
+      等距曲線，四周順基地形狀）。
+
+      為什麼不沿用等距曲線再「轉正」：等距曲線的方位隨基地界線變化，
+      沒有任何一段是正向的。要正向就得換構造，不是調參數——這與整票的
+      「換基準不是加參數」是同一件事。
+    """
     P = rules.params
     tiers = P.道路層級寬度_m
     pad = axis_pad()
-    b = min(max(math.sqrt(block_area * _BLOCK_SHAPE_FACTOR), P.街廓深度下限_m), P.街廓深度上限_m)
+    b = min(
+        max(math.sqrt(block_area * _BLOCK_SHAPE_FACTOR), P.街廓深度下限_m),
+        P.街廓深度上限_m,
+    )
+    zone = apron.grid_zone if not apron.grid_zone.is_empty else core
 
-    inner = _polygonal(core.buffer(-b))
+    if orientation == "正向":
+        return _plan_axes_loop_cardinal(
+            core, entry, axis_deg, block_area, rules, apron=apron, zone=zone, b=b
+        )
+
+    inner = _polygonal(zone.buffer(-b))
     parts = sorted_parts_list(parts_of(inner))
     if not parts:
         return (
             f"可配置範圍內縮 {b:,.0f} m 後為空，無法形成環路"
             "（基地尺度相對街廓目標面積過小；改用單一脊線或較小的街廓目標面積）"
         )
-    inner_main = max(parts, key=lambda p: (round(p.area, 6), round(p.bounds[0], 6)))
+    inner_main = max(parts, key=lambda pp: (round(pp.area, 6), round(pp.bounds[0], 6)))
     if inner_main.area < block_area * 0.25:
         return (
             f"環路內圈僅 {inner_main.area:,.0f} ㎡（< 街廓目標面積的 1/4），"
@@ -820,28 +1086,11 @@ def _plan_axes_loop(
         )
     ring = inner_main.exterior.simplify(_LOOP_SIMPLIFY_M, preserve_topology=True)
     if not ring.within(core.buffer(0.5)):
-        ring = inner_main.exterior  # 化簡後外凸，退回未化簡的環
+        ring = inner_main.exterior
 
-    # 連接線：自出入口沿內向法向進入，至首次與環線相交處為止。
-    r = math.radians(inward_deg)
-    diag = math.hypot(core.bounds[2] - core.bounds[0], core.bounds[3] - core.bounds[1])
-    ray = LineString(
-        [(entry.x, entry.y), (entry.x + math.cos(r) * diag, entry.y + math.sin(r) * diag)]
-    )
-    seg = clip_line_component(ray, core, entry)
-    if seg is None or seg.length < MIN_ENTRANCE_M:
-        return "出入口沿內向法向進不了可配置範圍，環路無法連接"
-    hit = seg.intersection(ring)
-    if hit.is_empty:
-        return (
-            f"出入口至環路的連接線未觸及環線（內向可用長度 {seg.length:,.0f} m，"
-            f"環線內縮 {b:,.0f} m）：改用單一脊線或較小的街廓目標面積"
-        )
-    pts = [g for g in ([hit] if isinstance(hit, Point) else getattr(hit, "geoms", ())) if isinstance(g, Point)]
-    if not pts:
-        pts = [Point(hit.centroid)]
-    d_hit = min(seg.project(p) for p in pts)
-    conn = substring(seg, 0.0, max(d_hit, MIN_ENTRANCE_M))
+    conn = _entry_connector(core, entry, axis_deg, ring)
+    if isinstance(conn, str):
+        return conn
 
     axes: list[Axis] = [
         Axis(line=conn, width_m=tiers["主要道路"], tier="主要道路",
@@ -849,31 +1098,23 @@ def _plan_axes_loop(
         Axis(line=LineString(ring.coords), width_m=tiers["主要道路"], tier="主要道路",
              role=f"環路主線（環長 {ring.length:,.0f} m，內縮 {b:,.0f} m）"),
     ]
-
-    # 放射道路間距。★ 間距要按**外圈街廓的平均寬度**算，不是按環線長度算：
-    #   外圈街廓是梯形，內邊長在環線上、外邊長在基地邊界上，而基地周長遠大於
-    #   環線周長（合成實測 1,160 m vs 370 m）。只用環線長度會少算三倍條數，
-    #   街廓平均面積因此從 1.05 公頃暴增到 2.71 公頃——**數字漂亮、街廓不可用**。
-    core_outer = max(sorted_parts_list(parts_of(core)), key=lambda p: round(p.area, 6))
+    core_outer = max(sorted_parts_list(parts_of(core)), key=lambda pp: round(pp.area, 6))
     band_mid_len = (ring.length + core_outer.exterior.length) / 2.0
     a = min(max(block_area / max(b, 1e-6), P.街廓深度下限_m), 400.0)
     m = max(2, round(band_mid_len / a))
     n_rad = 0
     for i in range(m):
-        s = ring.interpolate(i / m, normalized=True)
-        ang = inward_normal_math_deg(inner_main, s)
+        sp = ring.interpolate(i / m, normalized=True)
+        ang = inward_normal_math_deg(inner_main, sp)
         if ang is None:
             continue
         out = math.radians(ang + 180.0)
         ln = clip_line_component(
-            LineString(
-                [
-                    (s.x - math.cos(out) * 2.0, s.y - math.sin(out) * 2.0),
-                    (s.x + math.cos(out) * (b + pad), s.y + math.sin(out) * (b + pad)),
-                ]
-            ),
-            core,
-            s,
+            LineString([
+                (sp.x - math.cos(out) * 2.0, sp.y - math.sin(out) * 2.0),
+                (sp.x + math.cos(out) * (b + pad), sp.y + math.sin(out) * (b + pad)),
+            ]),
+            core, sp,
         )
         if ln is None or ln.length < MIN_FRONTAGE_M:
             continue
@@ -882,34 +1123,7 @@ def _plan_axes_loop(
             Axis(line=ln, width_m=tiers["次要道路"], tier="次要道路",
                  role=f"外圈放射次要道路 {i + 1}/{m}")
         )
-
-    if inner_main.area > 2.0 * block_area:
-        mrr = inner_main.minimum_rotated_rectangle
-        cs = list(mrr.exterior.coords)[:-1] if mrr.geom_type == "Polygon" else []
-        if len(cs) >= 4:
-            e = max(
-                ((cs[i], cs[(i + 1) % len(cs)]) for i in range(len(cs))),
-                key=lambda pr: round(math.hypot(pr[1][0] - pr[0][0], pr[1][1] - pr[0][1]), 6),
-            )
-            dx, dy = e[1][0] - e[0][0], e[1][1] - e[0][1]
-            n = math.hypot(dx, dy)
-            c = inner_main.centroid
-            ln = clip_line_component(
-                LineString(
-                    [
-                        (c.x - dx / n * diag, c.y - dy / n * diag),
-                        (c.x + dx / n * diag, c.y + dy / n * diag),
-                    ]
-                ),
-                core,
-                c,
-            )
-            if ln is not None and ln.length >= MIN_FRONTAGE_M:
-                axes.append(
-                    Axis(line=ln, width_m=tiers["服務道路"], tier="服務道路",
-                         role="內圈服務道路（內圈面積大於 2 倍街廓目標面積時加設）")
-                )
-
+    axes.extend(_collector_axes(apron, tiers))
     return AxisPlan(
         axes=tuple(axes),
         orientations=1 + (1 if n_rad else 0),
@@ -921,8 +1135,146 @@ def _plan_axes_loop(
             "放射次要道路條數": n_rad,
             "放射間距_m": round(a, 1),
             "外圈中線長度_m": round(band_mid_len, 1),
+            "收邊道路條數": len(apron.collectors),
         },
     )
+
+
+def _plan_axes_loop_cardinal(
+    core: BaseGeometry, entry: Point, axis_deg: float, block_area: float,
+    rules: PlacementRules, *, apron: Apron, zone: BaseGeometry, b: float,
+) -> AxisPlan | str:
+    """正向矩形環：於正向格網區內嵌一個**軸對齊**矩形環，四邊全部正向。
+
+    內縮量依 `綠帶收邊排深度階梯` 的同一組係數**由小到大**試（內縮越大矩形越小、
+    越容易整個落在格網區內），取第一個可用者。確定性：固定係數、依序取。
+    """
+    P = rules.params
+    tiers = P.道路層級寬度_m
+    to_work, to_world = work_frame(entry, axis_deg)
+    zone_w = to_work(zone)
+    if zone_w.is_empty:
+        return "正向格網區為空，無法形成正向矩形環"
+    zminx, zminy, zmaxx, zmaxy = zone_w.bounds
+    tried: list[str] = []
+    for f in sorted(P.綠帶收邊排深度階梯):
+        # 係數由小到大 → 內縮量由大到小：矩形越小越容易整個落在格網區內。
+        inset = b / f
+        rx0, ry0 = zminx + inset, zminy + inset
+        rx1, ry1 = zmaxx - inset, zmaxy - inset
+        if rx1 - rx0 < MIN_FRONTAGE_M or ry1 - ry0 < MIN_FRONTAGE_M:
+            tried.append(f"內縮 {inset:.0f} m→矩形退化")
+            continue
+        rect = box(rx0, ry0, rx1, ry1)
+        if not LineString(rect.exterior.coords).within(zone_w.buffer(0.5)):
+            tried.append(f"內縮 {inset:.0f} m→矩形環不在格網區內")
+            continue
+        if rect.area < block_area * 0.25:
+            tried.append(f"內縮 {inset:.0f} m→內圈 {rect.area:,.0f} ㎡ 過小")
+            continue
+        ring_w = LineString(rect.exterior.coords)
+        ring = to_world(ring_w)
+        conn = _entry_connector(core, entry, axis_deg, ring)
+        if isinstance(conn, str):
+            tried.append(f"內縮 {inset:.0f} m→{conn[:24]}")
+            continue
+        axes: list[Axis] = [
+            Axis(line=conn, width_m=tiers["主要道路"], tier="主要道路",
+                 role=f"自出入口沿正向進入之連接段（長 {conn.length:,.0f} m）"),
+            Axis(line=ring, width_m=tiers["主要道路"], tier="主要道路",
+                 role=f"**正向矩形環**主線（環長 {ring.length:,.0f} m，內縮 {inset:,.0f} m）"),
+        ]
+        # 外圈放射道路改為**正向**：矩形四邊各沿其法向（也是正向）向外延伸
+        a = min(max(block_area / max(inset, 1e-6), P.街廓深度下限_m), 400.0)
+        n_rad = 0
+        edges = (
+            ("x", rx0, rx1, ry0, -1.0, "下"), ("x", rx0, rx1, ry1, 1.0, "上"),
+            ("y", ry0, ry1, rx0, -1.0, "左"), ("y", ry0, ry1, rx1, 1.0, "右"),
+        )
+        for kind, lo, hi, fixed, sign, name in edges:
+            span = hi - lo
+            k = max(1, round(span / a))
+            for i in range(1, k):
+                t = lo + span * i / k
+                if kind == "x":
+                    ln_w = LineString([(t, fixed - sign * 2.0),
+                                       (t, fixed + sign * (b + axis_pad()))])
+                    near = Point(t, fixed)
+                else:
+                    ln_w = LineString([(fixed - sign * 2.0, t),
+                                       (fixed + sign * (b + axis_pad()), t)])
+                    near = Point(fixed, t)
+                ln = clip_line_component(to_world(ln_w), core, to_world(near))
+                if ln is None or ln.length < MIN_FRONTAGE_M:
+                    continue
+                n_rad += 1
+                axes.append(
+                    Axis(line=ln, width_m=tiers["次要道路"], tier="次要道路",
+                         role=f"正向外圈次要道路（{name}邊 {i}/{k - 1}）")
+                )
+        axes.extend(_collector_axes(apron, tiers))
+        return AxisPlan(
+            axes=tuple(axes),
+            orientations=2,
+            detail={
+                "主軸方位角_度": round(axis_deg % 180.0, 4),
+                "環型式": "正向矩形環",
+                "環線長度_m": round(ring.length, 1),
+                "矩形內縮_m": round(inset, 1),
+                "內圈面積_m2": round(rect.area, 1),
+                "連接段長度_m": round(conn.length, 1),
+                "正向外圈次要道路條數": n_rad,
+                "外圈間距_m": round(a, 1),
+                "收邊道路條數": len(apron.collectors),
+                "內縮階梯嘗試": tried,
+            },
+        )
+    return (
+        "正向矩形環嵌不進正向格網區（不規則基地上軸對齊矩形難以內嵌）："
+        f"（{'；'.join(tried) if tried else '無可試內縮量'}）。"
+        "★ 這是**正向基準製造的新失效路徑**，與「內縮後為空」不是同一件事："
+        "順基地軸的等距曲線環在同一個基地上可能成立。"
+        "可照做的調整：`--road-forms 單一脊線` 只跑袋狀路網，"
+        "或 `--road-orientation 順基地軸` 切回"
+    )
+
+
+def _entry_connector(
+    core: BaseGeometry, entry: Point, axis_deg: float, ring: BaseGeometry
+) -> LineString | str:
+    """自出入口沿 `axis_deg` 進入，至首次與環線相交處為止。"""
+    r = math.radians(axis_deg)
+    diag = math.hypot(core.bounds[2] - core.bounds[0], core.bounds[3] - core.bounds[1])
+    ray = LineString(
+        [(entry.x, entry.y), (entry.x + math.cos(r) * diag, entry.y + math.sin(r) * diag)]
+    )
+    seg = clip_line_component(ray, core, entry)
+    if seg is None or seg.length < MIN_ENTRANCE_M:
+        return "出入口沿該方位進不了可配置範圍，環路無法連接"
+    hit = seg.intersection(ring)
+    if hit.is_empty:
+        return "出入口至環路的連接線未觸及環線：改用單一脊線或較小的街廓目標面積"
+    pts = [
+        g for g in ([hit] if isinstance(hit, Point) else getattr(hit, "geoms", ()))
+        if isinstance(g, Point)
+    ]
+    if not pts:
+        pts = [Point(hit.centroid)]
+    d_hit = min(seg.project(pt) for pt in pts)
+    return substring(seg, 0.0, max(d_hit, MIN_ENTRANCE_M))
+
+
+def _collector_axes(apron: Apron, tiers: dict[str, float]) -> list[Axis]:
+    return [
+        Axis(
+            line=col, width_m=tiers["服務道路"], tier="服務道路",
+            role=(
+                f"沿隔離綠帶之收邊道路 {i}/{len(apron.collectors)}"
+                f"（**順界線，非正向**；距綠帶內緣 {apron.depth_m:,.1f} m）"
+            ),
+        )
+        for i, col in enumerate(apron.collectors, 1)
+    ]
 
 
 # ---------------------------------------------------------------- 單一候選
@@ -1003,6 +1355,7 @@ def _build_one(
     form: str,
     block_area: float,
     park_position: str,
+    road_orientation: str,
     target_zone: str,
     substitute_land_ratio: float,
     building_coverage_pct: float | None,
@@ -1064,11 +1417,48 @@ def _build_one(
     if inward is None:
         return f"出入口（臨路段 {entry_t:.0%} 位置）取不到內向法向（該點不在基地外環上）"
 
-    # ── ③ 主要道路
+    # ── ③ 主要道路：方位基準（使用者專業判斷級，2026-09-01）
+    if road_orientation not in ROAD_ORIENTATIONS:
+        raise ValueError(
+            f"未知的道路方位基準 {road_orientation!r}；合法值：{list(ROAD_ORIENTATIONS)}"
+        )
+    if road_orientation == "正向":
+        snapped = snap_to_cardinal(site_geom, entry, inward)
+        if snapped is None:
+            return (
+                f"出入口（臨路段 {entry_t:.0%} 位置）四個正向都不指向基地內"
+                "（出入口位於極銳的角隅）：正向主軸無從進入。"
+                "★ 正向基準製造的新失效路徑，可換 `--entry-positions` 或切回 "
+                "`--road-orientation 順基地軸`"
+            )
+        axis_deg, axis_basis = snapped
+    else:
+        axis_deg = inward
+        axis_basis = (
+            f"主軸沿出入口的內向法向 {inward:.1f}°（**方位基準已切回「順基地軸」**，"
+            "非使用者 2026-09-01 決定的正向）。"
+        )
+
+    # ── ⑤ 混合方位：緊鄰綠帶的最後一排順界線走（使用者專業判斷級）
+    #    ★ 只在正向基準下設收邊排：順基地軸下路網本來就大致平行界線，
+    #      再加一條順界線的收邊道路只是多切一刀。
+    apron = (
+        greenbelt_apron(core, gb, block_area, rules)
+        if road_orientation == "正向"
+        else Apron(grid_zone=core, collectors=(), depth_m=None,
+                   basis="方位基準為順基地軸，不設綠帶收邊排（路網本已大致平行界線）。")
+    )
+
     if form == "單一脊線":
-        plan = _plan_axes_spine(core, entry, inward, block_area, rules)
+        plan = _plan_axes_spine(
+            core, entry, axis_deg, block_area, rules,
+            apron=apron, orientation=road_orientation,
+        )
     elif form == "環路":
-        plan = _plan_axes_loop(core, entry, inward, block_area, rules)
+        plan = _plan_axes_loop(
+            core, entry, axis_deg, block_area, rules,
+            apron=apron, orientation=road_orientation,
+        )
     else:
         raise ValueError(f"未知的主要道路型式 {form!r}；合法值：{ROAD_FORMS}")
     if isinstance(plan, str):
@@ -1357,6 +1747,77 @@ def _build_one(
         parcels.append(Parcel(use=frag_use, geom=g, area_m2=g.area))
     parcels.append(Parcel(use="道路用地", geom=road_final, area_m2=road_final.area))
 
+    # ── ③ 驗算：道路方位**實際**落在哪，不是只宣告。
+    #
+    # ★ 同滯洪的教訓（06R2 前一票）：宣告的意圖不是量測的結果。
+    #   「本方案採正向」寫在 params 裡零成本，但如果軸線構造有誤、或某條軸線被
+    #   基地形狀扭成斜的，報表上看不出來。所以方位一律量。
+    tol = P.正向容差_度
+    主次軸 = unary_union(
+        [a.line for a in axes if a.tier in ("主要道路", "次要道路")]
+    ) if any(a.tier in ("主要道路", "次要道路") for a in axes) else None
+    主次_內, 主次_總 = cardinal_share(主次軸, tol) if 主次軸 is not None else (0.0, 0.0)
+    主次_正向佔比 = round(主次_內 / 主次_總, 4) if 主次_總 > 0 else None
+    主次_偏離 = weighted_cardinal_deviation(主次軸) if 主次軸 is not None else None
+    # 交付的道路面**邊界**（review 在 06R 上用的同一個口徑，供正向前後對照）
+    邊界_內, 邊界_總 = cardinal_share(road_final, tol)
+    邊界_正向佔比 = round(邊界_內 / 邊界_總, 4) if 邊界_總 > 0 else None
+
+    # ── ⑤ 驗算：綠帶收邊排是否真的順界線
+    #
+    # ★ 主要量法是**深度均勻性**，不是角度。「順綠帶走」的物理意義就是那一排
+    #   **深度固定**（是等寬帶，不是楔形）；而角度量在偏移曲線的圓角處會失真：
+    #   實測（善化案，round join）平行偏差平均 0.31°、**最大 3.36°**，但同一條線
+    #   的深度是 44.4~44.5 m ——最大值那幾個樣本落在折點的圓弧上，參考線的切線
+    #   取在頂點，量到的是取樣假影，不是實際傾斜。
+    #   ⚠ 這**不是**放寬容差把訊號吞掉（04b 第 3 條的教訓）：深度均勻性是**更嚴**
+    #     的物理陳述，且獨立於角度量；平均值仍以容差把關，最大值照樣回報供診斷。
+    #
+    # ★ 曾試過 mitre join 想消掉圓角，實測**更糟**：平行偏差平均 4.81°、最大 66.5°、
+    #   深度 44.5~55.5 m——mitre 在折點拉出尖角，等寬帶就不等寬了。維持 round。
+    收邊道路 = [a for a in axes if "收邊道路" in a.role]
+    收邊平行偏差 = None
+    收邊深度均勻性 = None
+    if 收邊道路 and not gb_union.is_empty:
+        devs = [local_parallel_deviation(a.line, gb_union) for a in 收邊道路]
+        devs = [d for d in devs if d is not None]
+        if devs:
+            收邊平行偏差 = {
+                "平均_度": round(sum(d[0] for d in devs) / len(devs), 3),
+                "最大_度": round(max(d[1] for d in devs), 3),
+            }
+        ds: list[float] = []
+        for a in 收邊道路:
+            n = 40
+            for i in range(n):
+                ds.append(a.line.interpolate((i + 0.5) / n, normalized=True).distance(gb_union))
+        if ds:
+            收邊深度均勻性 = {
+                "最小_m": round(min(ds), 2), "最大_m": round(max(ds), 2),
+                "全距_m": round(max(ds) - min(ds), 2),
+            }
+
+    # ── ⑤ 街廓深度與深寬比（06R2 一併補：06R 把街廓從目標深度改成目標面積，
+    #    深度因此變成沒人管的衍生量，而使用者會問它）
+    深度資料 = [block_depth_and_width(b) for b in buildable]
+    深度 = sorted(d for d, _w in 深度資料 if d > 0)
+    深寬比 = sorted(
+        round(d / w, 4) for d, w in 深度資料 if w > 1e-9 and d > 0
+    )
+    等效深度 = sorted(
+        round(b.area / w, 1) for b, (_d, w) in zip(buildable, 深度資料) if w > 1e-9
+    )
+
+    def _stat(xs: list[float]) -> dict | None:
+        if not xs:
+            return None
+        n = len(xs)
+        mid = xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2.0
+        return {
+            "平均": round(sum(xs) / n, 2), "中位": round(mid, 2),
+            "最小": round(xs[0], 2), "最大": round(xs[-1], 2), "n": n,
+        }
+
     # ── ④ 驗算：滯洪**實際**落在哪，不是只宣告。
     #
     # ★ 方位是宣告的意圖，不是量測的結果，中間原本沒有人核對——`滯洪池_方位` 是
@@ -1410,7 +1871,23 @@ def _build_one(
         "出入口_該處劃設路寬_m": access.road_width_m,
         "出入口_依據": access.basis,
         "出入口_為宣告假設": access.assumed,
-        # ── ③ 路網
+        # ── ③ 路網與方位
+        "道路方位基準": road_orientation,
+        "道路方位基準_provenance": (
+            "使用者專業判斷（2026-09-01「道路希望為正東西南北向」）"
+            if road_orientation == "正向"
+            else "★ 已切回「順基地軸」——**非**使用者 2026-09-01 的決定"
+        ),
+        "道路方位基準_依據": axis_basis,
+        "主軸方位角_度": round(axis_deg % 180.0, 4),
+        "主軸偏離正向_度": round(deviation_from_cardinal(axis_deg % 180.0), 4),
+        "主次要道路_正向佔長度比": 主次_正向佔比,
+        "主次要道路_加權偏離正向_度": round(主次_偏離, 4) if 主次_偏離 is not None else None,
+        "正向容差_度": tol,
+        # ★ 道路**面邊界**的正向佔比：與 06R 的 review 用的是同一個口徑，
+        #   供「正向前 vs 正向後」對照。它必然低於軸線的佔比，因為邊界包含
+        #   順界線的收邊道路、街角截線、以及基地界線本身切出來的那些邊。
+        "道路邊界_正向佔長度比": 邊界_正向佔比,
         "主要道路型式": form,
         "道路層級寬度_m": dict(P.道路層級寬度_m),
         "道路層級面積_m2": {t: round(tier_area[t], 1) for t in TIER_ORDER},
@@ -1493,6 +1970,41 @@ def _build_one(
             "那份順序講的是規劃邏輯（各配在哪一側，決定方位），這裡是面積結算順序。"
         ),
         # ── ⑤／⑦ 街廓與比例
+        # ── ⑤ 綠帶收邊排（混合方位）
+        "綠帶收邊排_深度_m": apron.depth_m,
+        "綠帶收邊排_道路條數": len(收邊道路),
+        "綠帶收邊排_面積_m2": (
+            round(core.area - apron.grid_zone.area, 1) if apron.depth_m else 0.0
+        ),
+        "綠帶收邊排_佔基地": (
+            round((core.area - apron.grid_zone.area) / site_area, 4)
+            if apron.depth_m and site_area else None
+        ),
+        "綠帶收邊排_與綠帶平行偏差": 收邊平行偏差,
+        "綠帶收邊排_平行容差_度": P.綠帶收邊排平行容差_度,
+        # ★ 主要量法：那一排是不是**等寬帶**。全距趨近 0 才是「順綠帶走」。
+        "綠帶收邊排_深度均勻性": 收邊深度均勻性,
+        "綠帶收邊排_量測定義": (
+            "「順綠帶走」以**深度均勻性**為主要量法：沿收邊道路每 1/40 取樣，量到"
+            "綠帶的距離，全距趨近 0 即為等寬帶（不是楔形）。"
+            "`與綠帶平行偏差` 為輔：**平均**受容差把關，**最大**僅供診斷"
+            "——偏移曲線在界線折點處是圓弧，那幾個樣本的參考切線取在頂點，"
+            "量到的是取樣假影（善化案實測平均 0.31°／最大 3.36°，而深度 44.4~44.5 m）。"
+        ),
+        "綠帶收邊排_依據": apron.basis,
+        # ── ⑤ 街廓深度與深寬比
+        "街廓深度_m": _stat(深度),
+        "街廓深寬比": _stat(深寬比),
+        "街廓等效均勻深度_m": _stat(等效深度),
+        "街廓深度量測定義": (
+            "★ 兩種定義都報，數字不可互換："
+            "①`街廓深度_m` ＝ **最小旋轉外接矩形的短邊**（`街廓深寬比` ＝ 短邊÷長邊）；"
+            "②`街廓等效均勻深度_m` ＝ **面積 ÷ 最小旋轉外接矩形長邊**。"
+            "非矩形街廓上兩者差 10~15 公尺（善化案 06R 實測：①平均 58.6 m、"
+            "②只有 41.7~52.3 m），差距本身就是「街廓不是矩形」的量度。"
+            "沒寫定義的數字會被當成同一件事比較——那與拿道路接觸長度去填形狀條文"
+            "是同一類錯誤。★ 統計對象為**可建築街廓**，不含編為公設者。"
+        ),
         "街廓數": len(kept),
         "街廓目標面積_m2": block_area,
         # 路網切出來的街廓（含後來編為公園／滯洪者）——票的 0.5~1.5 公頃門檻對這個
@@ -1552,6 +2064,36 @@ def _build_one(
             "列待人工確認。本規範不要求二條獨立聯外道路（那是非都市總編§26，不可互引）。"
         ),
     }
+    if road_orientation != "正向":
+        params["⚠道路方位基準已切回"] = (
+            f"本方案的道路方位基準為「{road_orientation}」，**不是**使用者 2026-09-01 "
+            "決定的正向（「道路希望為正東西南北向」）。該決定的 provenance 為"
+            "**使用者專業判斷**級，優先於產線的設計判斷——切回是刻意的對照或除錯用，"
+            "交付前請確認使用者同意。"
+        )
+    if apron.degraded:
+        params["⚠綠帶收邊排未能成立"] = apron.basis
+    if (
+        收邊平行偏差 is not None
+        and 收邊平行偏差["平均_度"] > P.綠帶收邊排平行容差_度
+    ) or (
+        收邊深度均勻性 is not None
+        and 收邊深度均勻性["全距_m"] > P.道路層級寬度_m["服務道路"]
+    ):
+        params["⚠綠帶收邊排不平行"] = (
+            f"收邊道路與綠帶內緣的局部平行偏差平均 "
+            f"{收邊平行偏差['平均_度'] if 收邊平行偏差 else float('nan'):.2f}°"
+            f"（容差 {P.綠帶收邊排平行容差_度:g}°）、深度全距 "
+            f"{收邊深度均勻性['全距_m'] if 收邊深度均勻性 else float('nan'):.2f} m。"
+            "收邊道路是綠帶內緣的等距偏移曲線，理論上是等寬帶；"
+            "超出代表偏移構造或裁切出了問題，須人工覆核。"
+        )
+    if 主次_正向佔比 is not None and road_orientation == "正向" and 主次_正向佔比 < 0.95:
+        params["⚠主次要道路未達正向比例"] = (
+            f"主要與次要道路落在正向 ±{tol:g}° 的長度只佔 {主次_正向佔比:.1%}"
+            "（驗收條件為 ≥95%）。軸線是精確構造的，未達比例代表有軸線被基地形狀"
+            "扭斜或層級標錯，須人工覆核。"
+        )
     if det_far:
         params["滯洪池_偏離臨路段側"] = (
             f"滯洪設施有 {len(det_far)} 塊、合計 {sum(aa for _dd, aa in det_far):,.0f} ㎡"
@@ -1624,11 +2166,21 @@ def generate_with_report(
     forms = tuple(p.get("road_forms", ROAD_FORMS))
     block_areas = tuple(float(x) for x in p.get("block_areas_m2", P.街廓目標面積_m2))
     park_positions = tuple(p.get("park_positions", PARK_POSITIONS))
+    road_orientation = str(p.get("road_orientation", P.道路方位基準))
+    if road_orientation not in ROAD_ORIENTATIONS:
+        raise ValueError(
+            f"未知的道路方位基準 {road_orientation!r}；合法值：{list(ROAD_ORIENTATIONS)}"
+        )
 
     notes: list[str] = []
     if access.assumed:
         notes.append(
             "★★ 本次以**宣告的假設出入口**生成（非判讀量得）：輸出不得用於送審。"
+        )
+    if road_orientation != "正向":
+        notes.append(
+            f"★★ 本次道路方位基準為「{road_orientation}」，**不是**使用者 2026-09-01 "
+            "決定的正向（使用者專業判斷級）。切回是刻意的對照或除錯用。"
         )
     if context is not None and context.anchors:
         notes.append(
@@ -1652,6 +2204,7 @@ def generate_with_report(
             form=form,
             block_area=block_area,
             park_position=park_position,
+            road_orientation=road_orientation,
             target_zone=target_zone,
             substitute_land_ratio=substitute_land_ratio,
             building_coverage_pct=building_coverage_pct,
@@ -1748,6 +2301,9 @@ __all__ = [
     "MIN_SPINE_LEN_M",
     "DEFAULT_SUBSTITUTE_LAND_RATIO",
     "build_greenbelt",
+    "greenbelt_apron",
+    "snap_to_cardinal",
+    "offset_inward",
     "resolve_access",
     "cut_piece",
 ]
