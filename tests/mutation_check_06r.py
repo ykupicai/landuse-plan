@@ -340,6 +340,15 @@ def main(argv: list[str]) -> int:
             continue
         ran += 1
         original = io.open(path, encoding="utf-8", newline="").read()
+        # ★ 定位字串一律以 LF 書寫，但工作區的檔案在 Windows 上是 CRLF
+        #   （`core.autocrlf`）。不換行尾的話，所有**跨行**的定位字串都會命中 0 次
+        #   而被記成 SKIP——那看起來像「原始碼改過了」，實際上是腳本自己在比對
+        #   兩種行尾。（讀寫給 newline="" 則是為了不把整個檔案的行尾改掉：
+        #   預設的 universal-newline 會讓每跑一次檢查，被碰過的檔案全部變成
+        #   「已修改」，還原也還不回原樣。）
+        eol = "\r\n" if "\r\n" in original else "\n"
+        old = old.replace("\n", eol)
+        new = new.replace("\n", eol)
         if original.count(old) != 1:
             print(f"[SKIP ] {i:>2}. {name}：定位字串命中 {original.count(old)} 次（需更新此 case）")
             bad.append(f"{name}（SKIP）")
