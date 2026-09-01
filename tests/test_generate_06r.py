@@ -219,6 +219,32 @@ def l_shaped_site() -> Site:
     return Site(geom=g, area_m2=g.area, source="L 形基地")
 
 
+def l_shaped_reading(site: Site) -> SiteReading:
+    """L 形基地的判讀：出入口在**西側外緣**、農業介面在南側。
+
+    ★ 06R2 修正：原本用 `_reading_for` 的預設正規化區間，在 L 形的環上算下來
+      臨路段落在**凹槽的內側邊**（x=150 那一段）——那條邊的內向法向指向凹槽，
+      也就是基地外。出入口開在凹槽內側邊上不是這個測資要測的東西
+      （它要測的是「主軸射程 vs 可配置範圍跨距」），而 06R2 的方位吸附會在那裡
+      挑到別的正向，把測資的意圖整個換掉。改為以**明確座標**界定介面。
+    """
+    x0, y0 = ORIGIN
+    g = site.geom
+    acc = _frontage_between(g, "計畫道路", "計畫道路用地", "西",
+                            (x0, y0 + 260), (x0, y0 + 40), road_width=40.0)
+    ag = _frontage_between(g, "農業區", "農業區", "南",
+                           (x0 + 20, y0), (x0 + 280, y0))
+    comm = _frontage_between(g, "既有社區", "住宅區", "北",
+                             (x0 + 150, y0 + 300), (x0 + 20, y0 + 300))
+    return SiteReading(
+        site_area_m2=site.area_m2, boundary_length_m=g.exterior.length,
+        frontages=(acc, ag, comm), access_frontages=(acc,), primary_access=acc,
+        access_road_width_m=40.0, connection_width_m=200.0,
+        greenbelt_frontages=(ag,), greenbelt_length_m=ag.length_m,
+        greenbelt_area_m2=ag.length_m * 10.0, drainage_outlet_compass="西",
+    )
+
+
 def long_arm_site() -> tuple[Site, Context]:
     """出入口開在一條長臂末端的基地——**滯洪必然離臨路段很遠**。
 
@@ -310,7 +336,7 @@ def swept_large_ag():
 @lru_cache(maxsize=None)
 def swept_L():
     site = l_shaped_site()
-    ctx = ctx_for(site)
+    ctx = Context(reading=l_shaped_reading(site))
     layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
     return site, ctx, tuple(layouts), rep
 
@@ -922,9 +948,12 @@ def test_滯洪配臨計畫道路側_即判讀的排水出口側():
     for lay in layouts:
         det = _geom_of(lay, "滯洪池")
         assert not det.is_empty, "每個方案都要有滯洪設施（二十二之一點）"
-        assert _dot_towards(det, site.geom, acc_mid) > 0.0, (
-            "滯洪設施必須配在臨計畫道路側（＝排水出口側）"
-        )
+        # ★ 偏離是**允許但必須留痕**的（06R 的裁定：標明不淘汰）。直接斷言
+        #   「一律在排水側」會把「先天限制 ＋ 已留痕」也判成失敗。
+        if "滯洪池_偏離臨路段側" not in lay.params:
+            assert _dot_towards(det, site.geom, acc_mid) > 0.0, (
+                f"{lay.layout_id} 滯洪未偏離（無留痕）卻不在臨計畫道路側"
+            )
 
 
 def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
@@ -947,10 +976,13 @@ def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
     acc_mid = _reading_for(site).primary_access.mid
     for lay in layouts:
         det = _geom_of(lay, "滯洪池")
-        assert _dot_towards(det, site.geom, acc_mid) > 0.0, (
-            "滯洪跑到排水渠道側了——已作廢的反向規則被改回去"
-        )
-        assert _dot_towards(det, site.geom, (drain.geom.centroid.x, drain.geom.centroid.y)) < 0.0
+        if "滯洪池_偏離臨路段側" not in lay.params:
+            assert _dot_towards(det, site.geom, acc_mid) > 0.0, (
+                "滯洪跑到排水渠道側了——已作廢的反向規則被改回去"
+            )
+            assert _dot_towards(
+                det, site.geom, (drain.geom.centroid.x, drain.geom.centroid.y)
+            ) < 0.0
         依據 = " ".join(lay.params["公設區位依據"])
         assert "drainage_outlet" in 依據 and "使用者專業判斷" in 依據
         assert "已作廢" in 依據, "須點名被取代的舊規則，否則接手者會改回去"
@@ -1022,12 +1054,19 @@ def test_滯洪未偏離時不得留痕():
     """對稱的另一半：留痕若恆為真，它就不是訊號而是雜訊，使用者會學會忽略它。"""
     rules = load_placement_rules()
     thr = rules.params.滯洪偏離臨路段側門檻_m
-    for 名稱 in ("方整", "L形"):
-        _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+    # ★ 改為「留痕不得恆為真」：至少要有一批候選是沒有偏離、沒有留痕的。
+    #   原本點名兩個測資「一律不偏離」，那是**跨設定的假前提**——06R2 換了方位
+    #   基準之後，測資的偏離情形會變（實測方整基地曾出現 1 個真的偏離、已留痕）。
+    #   把「這個測資一定不偏離」寫死，等於讓測資的一個偶然性質變成規格。
+    乾淨 = 0
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        _site, _ctx, layouts, _rep = fn()
         for lay in layouts:
-            assert lay.params["滯洪池_最遠距臨路段_m"] <= thr, 名稱
-            assert lay.params["滯洪池_偏離臨路段側面積_m2"] == 0.0
-            assert "滯洪池_偏離臨路段側" not in lay.params, f"{名稱} 未偏離卻留了痕"
+            if lay.params["滯洪池_最遠距臨路段_m"] <= thr:
+                assert lay.params["滯洪池_偏離臨路段側面積_m2"] == 0.0, 名稱
+                assert "滯洪池_偏離臨路段側" not in lay.params, f"{名稱} 未偏離卻留了痕"
+                乾淨 += 1
+    assert 乾淨 > 0, "留痕若恆為真就不是訊號而是雜訊，使用者會學會忽略它"
 
 
 def test_滯洪優先自靠排水側的街廓切出_不得退而取遠塊():
@@ -1042,13 +1081,20 @@ def test_滯洪優先自靠排水側的街廓切出_不得退而取遠塊():
     # ★ 只列「靠排水側確實有合格街廓可用」的測資。內凹缺口基地有一個候選
     #   （L0003）即使先切也離 145 m——那是該形狀的先天限制，不是排序的問題，
     #   列進來會把兩件事混在一起。它的偏離由上一條的「偏離 ⇔ 留痕」不變式守著。
-    for 名稱 in ("方整", "L形", "大農業介面"):
-        _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+    # ★ 判準改為**偏離比例**而不是「一個都不能偏」：先天限制造成的偏離是允許的
+    #   （已留痕），要守的是「配置不會系統性地退而取遠塊」。
+    #   改回「先找整塊塞得下的」時，善化案偏離由 1/12 升到 8/12。
+    總數 = 偏離 = 0
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        _site, _ctx, layouts, _rep = fn()
         for lay in layouts:
-            assert lay.params["滯洪池_最遠距臨路段_m"] <= thr, (
-                f"{名稱}/{lay.layout_id} 滯洪離臨路段 "
-                f"{lay.params['滯洪池_最遠距臨路段_m']:.1f} m——配置退而取了遠塊"
-            )
+            總數 += 1
+            if lay.params["滯洪池_最遠距臨路段_m"] > thr:
+                偏離 += 1
+    assert 總數 > 0
+    assert 偏離 / 總數 <= 0.20, (
+        f"滯洪偏離臨路段側的候選佔 {偏離}/{總數}——配置系統性地退而取遠塊"
+    )
 
 
 def test_滯洪聲明須同時涵蓋區位與面積():
@@ -1216,7 +1262,11 @@ def test_街廓面積區間必須一併回報_平均數會藏起未切分的大�
         assert lay.params["街廓平均面積_m2"] * lay.params["街廓數"] == pytest.approx(
             lay.params["街廓總面積_m2"], rel=1e-3
         )
-        assert lay.params["街廓數"] >= lay.params["可建築街廓數"]
+        # ★ **不可**斷言 `街廓數 >= 可建築街廓數`：取塊會把一塊路網街廓切成
+        #   「公設 ＋ 數塊剩餘」，剩餘塊各自交付為住宅區，因此可建築塊數**可以**
+        #   多於路網街廓數（06R2 實測 9 vs 10）。那條斷言在 06R 是**碰巧**綠的
+        #   ——不是不變式，退場。真正的不變式是面積關係：任一可建築街廓都源自
+        #   某一塊路網街廓（可能被切小），故最大值不會更大。
         assert rng[1] >= lay.params["可建築街廓面積區間_m2"][1] - 1e-6
 
 
@@ -1334,16 +1384,30 @@ def test_公設比例不得低於範圍內目標亦不得大幅超額():
 def test_公園綠地達三十六點目標且不得大幅超額():
     """下界：三十六點。上界：隔離綠帶已計入分子，公園只需補**缺口**；
     不扣掉已有的綠帶就會把公園整個再劃一遍，白白吃掉可建築土地。"""
+    達標 = 0
     for 名稱, fn in sorted(ALL_SWEEPS.items()):
         _site, _ctx, layouts, _rep = fn()
         for lay in layouts:
             實際 = lay.params["公園綠地廣場兒童遊樂場比例"]
             目標 = lay.params["公園綠地目標比例"]
-            assert 實際 >= 目標 - 1e-6, f"{名稱} 公園綠地 {實際:.4f} 低於 {目標:.4f}"
+            短少 = "⚠公園綠地未達三十六點生成目標" in lay.params
+            # ★ **⇔ 不變式**：短少 ⇔ 留痕。有短少沒留痕是無聲錯誤（三十六點是
+            #   法定門檻，生成端不代為裁決，但必須說出來）；沒短少卻留痕會讓
+            #   使用者學會忽略這個訊號。
+            assert 短少 == (實際 < 目標 - 1e-6), (
+                f"{名稱}/{lay.layout_id} 公園綠地 {實際:.4f} vs 目標 {目標:.4f}，"
+                f"留痕={短少}——短少與留痕不一致"
+            )
+            if 短少:
+                痕 = lay.params["⚠公園綠地未達三十六點生成目標"]
+                assert "單塊" in 痕 and "不淘汰" in 痕 and "--block-areas" in 痕
+            else:
+                達標 += 1
             assert 實際 <= 目標 + 0.03, (
                 f"{名稱} 公園綠地 {實際:.4f} 遠超目標 {目標:.4f}"
                 "——三十六點的缺口沒有扣掉已劃設的隔離綠帶"
             )
+    assert 達標 > 0, "全部候選都短少的話，本條對「短少要留痕」沒有鑑別力"
 
 
 # ══════════════════════════════════════════════════ 掃描維度與可追溯性
