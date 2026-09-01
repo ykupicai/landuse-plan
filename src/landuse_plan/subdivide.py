@@ -1,38 +1,42 @@
 # -*- coding: utf-8 -*-
-"""遞迴切分 — 以基地最小外接矩形遞迴切分為街廓，切分線 buffer 成道路。
+"""路網幾何 — 由**軸線清單**構築道路網並切出街廓，以及臨路量測。
 
-## 演算法
+## ★ 2026-09-01（ticket 06R）：遞迴切分骨幹已移除
 
-1. 取基地**最小外接矩形**（`minimum_rotated_rectangle`）的長軸方位角 θ。
-2. 把基地旋轉 −θ 進入軸對齊工作座標。所有切分在此座標系做，最後旋轉回來。
-3. 對工作座標的**外框（bbox）**做二分遞迴：每層沿較長邊自中點切一刀，切到
-   「再切下去街廓深度會小於目標」為止。遞迴層數決定道路層級（第 0 刀最寬）。
-4. 切分線 buffer 成道路帶，與基地取交集得道路網。
-5. 街廓 ＝ 基地 − 道路網。
+初版（ticket 06）的骨幹是「取基地最小外接矩形、沿較長邊自中點遞迴切一刀」。
+使用者以真實基地（善化圳西段 8.4536 公頃）看過產出後否決，根因不是參數：
 
-## 這個演算法會在哪裡失效——**這是設計限制，不是待修的 bug**
+| 初版產出 | 值 | 問題 |
+|---|---|---|
+| 道路率 | 25.61% | 實務約 15~25% |
+| 換算路長 | 2,706 m | 8.45 公頃內佈 2.7 公里道路 |
+| 街廓數／平均面積 | 30 個／0.21 公頃 | 都市計畫住宅區街廓通常 0.5~1.5 公頃 |
+| 寬 ≥20 m 之道路 | 佔道路面積 **0.1%** | 層級按遞迴深度給，第一刀最寬，而第一刀是橫貫基地的最長一刀——「主20次12服8」的層級**實際上沒有形成** |
+| 出入口 | 無 | 生成時完全不知道基地只有西北 153.7 m 臨路 |
 
-切分是對**外接矩形**做的，不是對基地本身。對凹多邊形（L 形、狹長、不規則）：
+**遞迴切分是自上而下的幾何切分，不是由可及性驅動的。規劃者從出入口開始畫。**
 
-- **L 形**：外框中點的那一刀可能整條落在缺口裡，該刀被剪成兩段或完全落空，
-  於是「本該分隔兩個街廓的路」不存在，或道路網分裂成互不相連的兩塊。
-  本模組會**偵測並回報**（`road_network_parts`），由 generate 端據以淘汰該候選，
-  不會靜靜地產出一個斷頭路網。
-- **狹長基地**（長寬比 > 4）：短邊方向永遠切不動，只會沿長邊切成一串，
-  結果是「一條路兩排街廓」的線形聚落，多數參數組合產出相同結果。
-- **凹多邊形的凹角**：街廓＝差集的產物，凹角處必然出現銳角與細條，
-  完全依賴 `geom_hygiene` 收拾。收不乾淨的部分會出現在 `offcuts`。
+因此 `plan_cuts` / `axis_options` / `mrr_long_axis_deg` / `Cut` / `Skeleton`
+連同 `SWEEP_AXIS_NAMES` / `SWEEP_BLOCK_DEPTH_M` 兩個掃描維度一併退場——
+它們是被否決的模型，不是可調參數。
 
-**善化案基地即為不規則形**，因此以上不是理論顧慮。候選集在這類基地上會顯著
-變少（多數組合被淘汰），淘汰統計會直接指出是哪個條件擋掉的。
+## 現行模型：軸線 → 道路網 → 街廓
 
-## 給 ticket 07 的介面（既有紋理延伸硬約束）
+```
+axes（每條含 line / width_m / tier）
+  ↓ 各自 buffer(width/2) 後 union，與**可配置範圍**取交集
+道路網（連通性逐零件檢查；層級面積依「主→次→服」逐層扣除已佔面積求得）
+  ↓ 可配置範圍 − 道路網
+街廓
+```
 
-`plan_cuts()` 收 `forced_axes: Sequence[LineString]`——**必須存在**的道路軸線，
-由 ticket 07 從 `Context.anchors`（既有計畫道路端點、溝渠軸線）導出。
-本票不實作其語意，傳入非空值時明確拋 `NotImplementedError`：
-**靜默忽略硬約束正是本專案最高危害的錯誤型態**（審議明列須串聯既有社區與
-藍綠帶，忽略了不會有任何錯誤訊息，會一路走到都委會）。
+層級由**角色**決定，不由遞迴深度決定：主要道路是自出入口進入的連續軸線（或環路），
+次要道路自它分支，服務道路收尾。層級寬度分布因此可驗證——這正是初版做不到的。
+
+`build_road_network` 不做任何淘汰判斷，只回報事實（連通塊數、各層級面積、
+主要道路是否連續、是否接到出入口）；淘汰與診斷一律由 `generate` 決定，
+因為只有它知道該把哪一種失效講成哪一句話（陷阱 11：診斷指錯方向會讓使用者
+去改基地界線而不是調參數）。
 """
 from __future__ import annotations
 
@@ -40,198 +44,197 @@ import math
 from dataclasses import dataclass
 from typing import Sequence
 
-from shapely.affinity import rotate
-from shapely.geometry import LineString, Polygon, box
+from shapely.affinity import rotate, translate
+from shapely.geometry import LineString, MultiLineString, Point, Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
-from .geom_hygiene import sorted_parts_list
+from .geom_hygiene import parts_of, sorted_parts_list
 
-# 遞迴層數上限。純粹是防呆：正常參數下停止條件會先生效。
-MAX_LEVEL = 8
+# 小於此面積的道路零件視為數值殘渣，不計入連通塊數。
+# ★ 不用 epsilon buffer 判連通：〈幾何差集的隱形產物會翻轉法律判定〉的教訓是
+#   拿趨近零的量做判定會出事。角點相觸的兩條路 union 後仍是兩個零件——
+#   那本來就不是可用的連接。
+_MIN_ROAD_PART_AREA_M2 = 1.0
 
-# 子格切分線兩端外延量的倍率——確保子路與親路實際重疊（有面積），不是點接觸。
-_PAD_FACTOR = 1.0
+# 軸線兩端外延量：確保子路與親路實際重疊（有面積），不是點接觸。
+_AXIS_PAD_M = 30.0
 
-# 小於此面積的子格不再遞迴（整格幾乎不在基地內）。
-_MIN_CELL_AREA_M2 = 1.0
+TIER_ORDER: tuple[str, ...] = ("主要道路", "次要道路", "服務道路")
 
 
 @dataclass(frozen=True)
-class Cut:
-    """一刀。`level` 0 為第一刀（最寬），數字越大層級越低。"""
+class Axis:
+    """一條道路軸線。`tier` 必須是 `TIER_ORDER` 之一。
+
+    `role` 是給人看的一句話（「自出入口進入之主軸」「環路」「次要分支 3/5」），
+    寫進方案 params 供追溯——層級是由角色決定的，角色說不出來就等於沒有層級。
+    """
 
     line: LineString
     width_m: float
-    level: int
+    tier: str
+    role: str = ""
+
+    def __post_init__(self) -> None:
+        if self.tier not in TIER_ORDER:
+            raise ValueError(f"未知的道路層級 {self.tier!r}；合法值：{TIER_ORDER}")
 
 
 @dataclass(frozen=True)
-class Skeleton:
-    """切分結果。"""
-
-    axis_deg: float
-    cuts: tuple[Cut, ...]
-    road: BaseGeometry  # 道路網（已與基地取交集）
-    blocks: tuple[Polygon, ...]  # 街廓（尚未做畸零地處理）
-    road_network_parts: int  # 道路網連通塊數；> 1 代表路網斷裂
-    # 切分線的方向數（1 或 2）。狹長基地只會有 1——所有刀同向、彼此平行，
-    # 路網永遠不相交。這與「凹形基地把刀切空」是兩種不同的失效原因，
-    # 淘汰統計必須分開報，否則使用者會照錯誤的方向去調參數。
-    orientations: int = 0
+class RoadNetwork:
+    road: BaseGeometry
+    blocks: tuple[Polygon, ...]
+    parts: int  # 道路網連通塊數；>1 代表路網斷裂
+    tier_area_m2: dict[str, float]  # 層級 → 面積（已逐層扣除重疊，總和 == road.area）
+    tier_length_m: dict[str, float]  # 層級 → 軸線在可配置範圍內的長度
+    primary_parts: int  # 主要道路自身的連通塊數；>1 代表主軸不連續
+    primary_length_m: float
 
     @property
     def road_area_m2(self) -> float:
         return self.road.area
 
 
-def mrr_long_axis_deg(geom: BaseGeometry) -> float:
-    """最小外接矩形長軸方位角（度，自 +X 逆時針，值域 [0, 180)）。
-
-    邊長相同時（正方形基地）取角度較小者——**確定性**所需，否則 GEOS 的頂點
-    順序變動會讓同一塊基地在不同執行得到 0° 或 90°。
-    """
-    mrr = geom.minimum_rotated_rectangle
-    if mrr.is_empty or mrr.geom_type != "Polygon":
-        return 0.0
-    cs = list(mrr.exterior.coords)[:-1]
-    if len(cs) < 3:
-        return 0.0
-    best: tuple[float, float] | None = None
-    for i in range(len(cs)):
-        (x0, y0), (x1, y1) = cs[i], cs[(i + 1) % len(cs)]
-        length = round(math.hypot(x1 - x0, y1 - y0), 6)
-        ang = round(math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0, 6)
-        key = (-length, ang)
-        if best is None or key < (-best[0], best[1]):
-            best = (length, ang)
-    return best[1] if best else 0.0
-
-
-def axis_options(geom: BaseGeometry) -> dict[str, float]:
-    """三個切分方向檔位。值為方位角（度）。
-
-    ★ 正方形或已軸對齊的基地會讓「長軸」與「正南北」重合。generate 端依角度
-      去重並把重複計入淘汰統計，不產出兩個一模一樣的方案。
-    """
-    a = mrr_long_axis_deg(geom)
-    return {
-        "長軸": a,
-        "短軸": (a + 90.0) % 180.0,
-        "正南北": 0.0,
-    }
-
-
-def _road_width_at(road_widths: Sequence[float], level: int) -> float:
-    return float(road_widths[min(level, len(road_widths) - 1)])
-
-
-def plan_cuts(
-    site_geom: BaseGeometry,
+def build_road_network(
+    core: BaseGeometry,
+    axes: Sequence[Axis],
     *,
-    axis_deg: float,
-    block_depth_m: float,
-    road_widths: Sequence[float],
-    forced_axes: Sequence[LineString] = (),
-    max_level: int = MAX_LEVEL,
-) -> Skeleton:
-    """對基地做遞迴切分，回傳骨架。
+    min_part_area_m2: float = _MIN_ROAD_PART_AREA_M2,
+) -> RoadNetwork:
+    """把軸線清單化為道路網，並切出街廓。
 
-    `forced_axes` 為 ticket 07 的接點（見模組 docstring）。本票傳入非空即硬錯。
+    ★ 層級面積用「主→次→服逐層扣除已佔面積」求得，而不是各層 buffer 面積相加：
+      相加會把交叉口重複計入，於是「寬 ≥15 m 者佔道路面積 X%」這個要驗證層級的
+      數字會被灌水。逐層扣除之後三層面積之和**恆等於** `road.area`。
     """
-    if forced_axes:
-        raise NotImplementedError(
-            "既有紋理延伸的錨定硬約束由 ticket 07 實作。"
-            "本版收到 forced_axes 但無法保證其被滿足，"
-            "因此明確拒絕而非靜默忽略——忽略硬約束不會有任何錯誤訊息，"
-            "而審議明列須串聯既有社區與藍綠帶。"
+    if not axes:
+        return RoadNetwork(
+            road=Polygon(), blocks=(), parts=0,
+            tier_area_m2={t: 0.0 for t in TIER_ORDER},
+            tier_length_m={t: 0.0 for t in TIER_ORDER},
+            primary_parts=0, primary_length_m=0.0,
         )
-    if not road_widths:
-        raise ValueError("road_widths 不得為空")
-    if block_depth_m <= 0:
-        raise ValueError("block_depth_m 必須為正")
 
-    origin = site_geom.centroid
-    work = rotate(site_geom, -axis_deg, origin=origin, use_radians=False)
-    pad = max(road_widths) * _PAD_FACTOR
+    strips_by_tier: dict[str, list[BaseGeometry]] = {t: [] for t in TIER_ORDER}
+    for a in axes:
+        strips_by_tier[a.tier].append(a.line.buffer(a.width_m / 2.0, cap_style=2))
 
-    raw: list[tuple[LineString, float, int]] = []
-    seen_orient: set[bool] = set()
+    road = unary_union([s for t in TIER_ORDER for s in strips_by_tier[t]]).intersection(core)
 
-    def rec(bounds: tuple[float, float, float, float], level: int) -> None:
-        if level > max_level:
-            return
-        minx, miny, maxx, maxy = bounds
-        w, h = maxx - minx, maxy - miny
-        if w <= 0 or h <= 0:
-            return
-        cell = box(minx, miny, maxx, maxy)
-        # 整格幾乎不在基地內（L 形基地的缺口）就不必再切——這正是凹形基地
-        # 產生「落空的刀」的地方，先在這裡剪掉，減少無謂的斷頭路。
-        if cell.intersection(work).area < _MIN_CELL_AREA_M2:
-            return
-        rw = _road_width_at(road_widths, level)
-        vertical = w >= h
-        span = w if vertical else h
-        # 停止條件：切完之後兩側都還要有一個目標深度的街廓，否則不切。
-        if span < 2.0 * block_depth_m + rw:
-            return
-        if vertical:
-            mid = (minx + maxx) / 2.0
-            line = LineString([(mid, miny - pad), (mid, maxy + pad)])
-            a = (minx, miny, mid - rw / 2.0, maxy)
-            b = (mid + rw / 2.0, miny, maxx, maxy)
+    tier_area: dict[str, float] = {}
+    tier_len: dict[str, float] = {}
+    claimed: BaseGeometry | None = None
+    primary_geom: BaseGeometry = Polygon()
+    for t in TIER_ORDER:
+        if strips_by_tier[t]:
+            g = unary_union(strips_by_tier[t]).intersection(core)
+            if claimed is not None and not claimed.is_empty:
+                g = g.difference(claimed)
+            claimed = g if claimed is None or claimed.is_empty else unary_union([claimed, g])
+            tier_area[t] = g.area
+            if t == "主要道路":
+                primary_geom = g
         else:
-            mid = (miny + maxy) / 2.0
-            line = LineString([(minx - pad, mid), (maxx + pad, mid)])
-            a = (minx, miny, maxx, mid - rw / 2.0)
-            b = (minx, mid + rw / 2.0, maxx, maxy)
-        raw.append((line, rw, level))
-        seen_orient.add(vertical)
-        rec(a, level + 1)
-        rec(b, level + 1)
-
-    rec(work.bounds, 0)
-
-    cuts = tuple(
-        Cut(line=rotate(ln, axis_deg, origin=origin, use_radians=False), width_m=rw, level=lv)
-        for ln, rw, lv in raw
-    )
-
-    if not cuts:
-        return Skeleton(
-            axis_deg=axis_deg,
-            cuts=(),
-            road=Polygon(),
-            blocks=(),
-            road_network_parts=0,
-            orientations=0,
+            tier_area[t] = 0.0
+        tier_len[t] = sum(
+            a.line.intersection(core).length for a in axes if a.tier == t
         )
 
-    strips = [c.line.buffer(c.width_m / 2.0, cap_style=2) for c in cuts]
-    road = unary_union(strips).intersection(site_geom)
-    # 連通性以「幾何零件數」判定，不用 epsilon buffer。
-    # 〈幾何差集的隱形產物會翻轉法律判定〉的教訓：拿趨近零的量做判定會出事。
-    # 角點相觸的兩條路 unary_union 後仍是兩個零件——那本來就不是可用的連接。
-    parts = sorted_parts_list(
-        [p for p in _as_polys(road) if p.area > _MIN_CELL_AREA_M2]
-    )
-    blocks = tuple(sorted_parts_list(_as_polys(site_geom.difference(road))))
+    parts = [p for p in parts_of(road) if p.area > min_part_area_m2]
+    blocks = tuple(sorted_parts_list(parts_of(core.difference(road))))
+    p_parts = [p for p in parts_of(primary_geom) if p.area > min_part_area_m2]
 
-    return Skeleton(
-        axis_deg=axis_deg,
-        cuts=cuts,
+    return RoadNetwork(
         road=road,
         blocks=blocks,
-        road_network_parts=len(parts),
-        orientations=len(seen_orient),
+        parts=len(parts),
+        tier_area_m2=tier_area,
+        tier_length_m=tier_len,
+        primary_parts=len(p_parts),
+        primary_length_m=tier_len.get("主要道路", 0.0),
     )
 
 
-def _as_polys(geom: BaseGeometry) -> list[Polygon]:
-    from .geom_hygiene import parts_of
+# ---------------------------------------------------------------- 工作座標系
 
-    return parts_of(geom)
+
+def work_frame(origin: Point, bearing_math_deg: float):
+    """回傳 `(to_work, to_world)` 一對函式：把幾何搬到「origin 為原點、指定方向為 +X」。
+
+    出入口的內向法向就是本產線的自然座標軸——主軸沿它進入，次要分支垂直於它。
+    在旋轉後的座標系裡下刀，量長度、算間距、判深度全部退化成一維算術，
+    比在世界座標裡解析幾何穩定得多。
+    """
+    ox, oy = origin.x, origin.y
+
+    def to_work(g: BaseGeometry) -> BaseGeometry:
+        return translate(rotate(g, -bearing_math_deg, origin=origin, use_radians=False), -ox, -oy)
+
+    def to_world(g: BaseGeometry) -> BaseGeometry:
+        return rotate(translate(g, ox, oy), bearing_math_deg, origin=origin, use_radians=False)
+
+    return to_work, to_world
+
+
+def inward_normal_math_deg(site_geom: BaseGeometry, at: Point, *, step_m: float = 1.0) -> float | None:
+    """邊界上一點的**內**法向（數學角，度；+X 為 0、逆時針為正）。
+
+    ★ 用「往哪邊走 0.5 公尺會落在基地內」判定，不用頂點順序（環的方向會因資料源
+      而異，`box()` 是逆時針、部分 shp 是順時針），也不用 `acos` 夾角
+      （凹頂點會回 360° 減內角，見 `geom_hygiene.interior_angles`）。
+    """
+    ring = None
+    for poly in parts_of(site_geom):
+        if poly.exterior.distance(at) < 1e-6:
+            ring = poly.exterior
+            break
+    if ring is None:
+        # 點不在任何外環上：不猜方向。
+        return None
+    s = ring.project(at)
+    a = ring.interpolate(max(0.0, s - step_m))
+    b = ring.interpolate(min(ring.length, s + step_m))
+    tx, ty = b.x - a.x, b.y - a.y
+    n = math.hypot(tx, ty)
+    if n < 1e-9:
+        return None
+    tx, ty = tx / n, ty / n
+    for nx, ny in ((-ty, tx), (ty, -tx)):
+        probe = Point(at.x + nx * 0.5, at.y + ny * 0.5)
+        if site_geom.contains(probe):
+            return math.degrees(math.atan2(ny, nx))
+    return None
+
+
+def clip_line_component(line: LineString, poly: BaseGeometry, near: Point) -> LineString | None:
+    """把軸線裁進多邊形，取**含（或最靠近）`near`** 的那一段連續截線。
+
+    ★ 為什麼不能直接用 `line.intersection(poly)`：不規則基地上一條穿越的直線會被
+      切成數段，`intersection` 回的是 MultiLineString。整條拿去 buffer 就會產出
+      互不相接的平行路段（初版狹長基地的失效型態），而且**長度會是各段之和**——
+      「主軸在基地內長 200 公尺」這種數字就會憑空多出基地外那幾段。
+      同型錯誤在 `reading._local_road_width` 已踩過一次（射線穿過兩條路，
+      `intersection.length` 把兩條相加，10 m 路量成 30 m）。
+    """
+    inter = line.intersection(poly)
+    if inter.is_empty:
+        return None
+    cands: list[LineString] = []
+    if isinstance(inter, LineString):
+        cands = [inter]
+    elif isinstance(inter, MultiLineString):
+        cands = list(inter.geoms)
+    else:  # GeometryCollection：可能夾著 Point（切線相觸），只取線
+        cands = [g for g in getattr(inter, "geoms", ()) if isinstance(g, LineString)]
+    cands = [c for c in cands if c.length > 1e-9]
+    if not cands:
+        return None
+    return min(cands, key=lambda c: (round(c.distance(near), 6), -round(c.length, 6)))
+
+
+def axis_pad() -> float:
+    return _AXIS_PAD_M
 
 
 # ── 臨路量測的兩個工程常數。★ 皆為量測容差，不是法定門檻（門檻是 8 公尺）。
@@ -253,9 +256,6 @@ def _as_polys(geom: BaseGeometry) -> list[Polygon]:
 #     畸零地處理（`geom_hygiene`）與逐零件寬度／面積檢查，不是靠這裡。
 #   - 另註：真正讓本產線不再產出幻影臨路的，主要是「道路最後才推導」
 #     （generate 的收尾段）；侵蝕是**縱深防禦**，不是唯一防線。
-#     早期把一個手寫自我接觸多邊形當測資的測試其實測不到侵蝕——
-#     `buffer()` 的面化本來就會丟掉 1-D 零件，`trace_m=0` 也一樣過。
-#     現行測試改用實體細條多邊形並掃 0.05／0.19／0.21 三點，才真的釘得住。
 #
 # 順序不可對調：先 buffer(-_TRACE_M) 消掉窄帶，再脹回來加探測距離。
 # 道路寬度有法定下限 8 公尺，10 公分的侵蝕不會動到它。
@@ -300,7 +300,7 @@ def frontage_length(
     # 取塊後的用地可能是 MultiPolygon（凹形街廓被矩形切成兩塊），沒有 .exterior。
     # 逐零件加總，不要假設單一多邊形。
     total = 0.0
-    for part in _as_polys(block):
+    for part in parts_of(block):
         inter = part.exterior.intersection(probe)
         if not inter.is_empty:
             total += float(getattr(inter, "length", 0.0))
@@ -308,11 +308,14 @@ def frontage_length(
 
 
 __all__ = [
-    "Cut",
-    "Skeleton",
-    "MAX_LEVEL",
-    "mrr_long_axis_deg",
-    "axis_options",
-    "plan_cuts",
+    "Axis",
+    "RoadNetwork",
+    "TIER_ORDER",
+    "build_road_network",
+    "work_frame",
+    "inward_normal_math_deg",
+    "clip_line_component",
+    "axis_pad",
+    "road_probe",
     "frontage_length",
 ]

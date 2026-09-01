@@ -299,6 +299,16 @@ def plan_case(
                 "缺值會使三十九點「未完成判定」，進而使每個候選的 Gate 結論"
                 "都停在「未完成判定」。"
             )
+        first = layouts[0].params if layouts else {}
+        if first.get("出入口_為宣告假設"):
+            state.warn(
+                "★★ 本次以**宣告的假設出入口**生成（`--assume-access`），非判讀量得："
+                f"{first.get('出入口_依據', '')} **輸出不得用於送審。**"
+            )
+        for lay in layouts:
+            msg = lay.params.get("道路率超出合理區間")
+            if msg:
+                state.warn(f"{lay.layout_id}：{msg}")
         _save_layouts(out_dir, layouts)
         state.done(
             "generate",
@@ -306,6 +316,29 @@ def plan_case(
                 "count": len(layouts),
                 "參數組合數": gen_report.combinations,
                 "淘汰統計": gen_report.rejections,
+                # ★ 票的驗收條件要看得到的量化結果，直接落進 run_state：
+                #   不必開 xlsx 也能核對道路率、街廓平均面積、層級寬度分布。
+                "配置量化": [
+                    {
+                        "id": lay.layout_id,
+                        "掃描組合": lay.params.get("掃描組合"),
+                        "道路率": lay.params.get("道路率"),
+                        "街廓數": lay.params.get("街廓數"),
+                        "街廓平均面積_ha": lay.params.get("街廓平均面積_ha"),
+                        "街廓面積區間_m2": lay.params.get("街廓面積區間_m2"),
+                        "可建築街廓數": lay.params.get("可建築街廓數"),
+                        "可建築街廓平均面積_ha": lay.params.get("可建築街廓平均面積_ha"),
+                        "道路層級佔道路面積比": lay.params.get("道路層級佔道路面積比"),
+                        "主要道路長度_m": lay.params.get("主要道路長度_m"),
+                        "隔離綠帶_佔基地": lay.params.get("隔離綠帶_佔基地"),
+                        "出入口_接觸臨路段長度_m": lay.params.get("出入口_接觸臨路段長度_m"),
+                        "公設實際比例_範圍內": lay.params.get("公設實際比例_範圍內"),
+                        "公園綠地廣場兒童遊樂場比例": lay.params.get(
+                            "公園綠地廣場兒童遊樂場比例"
+                        ),
+                    }
+                    for lay in layouts
+                ],
             },
         )
         for n in gen_report.notes:

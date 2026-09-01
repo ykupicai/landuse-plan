@@ -1,19 +1,28 @@
 # -*- coding: utf-8 -*-
-"""公設配置策略 — 載入 `config/rules/公設配置策略.yaml` 並據以指派街廓用途。
+"""配置作業順序與參數 — 載入 `config/rules/公設配置策略.yaml`。
 
 ## 這一層的地位
 
-規則全部是**設計判斷**，不是法條。載入時強制每條都有 `provenance`，缺就硬錯——
-理由是這些規則長得跟判準很像（都是 YAML、都有依據欄），一旦混為一談，
-使用者會以為「公園配鄰社區側」是法定要求。`config/rules/公設配置策略.yaml`
-的檔頭把兩者的地位差異寫死了。
+規則分三級 provenance（法條 > 使用者專業判斷 > 設計判斷），載入時強制每一步、
+每一項參數都有 provenance，缺就硬錯——理由是這些規則長得跟判準很像（都是 YAML、
+都有依據欄），一旦混為一談，使用者會以為「鄰里公園配鄰社區側」是法定要求。
 
-## 無資料時的誠實
+**改這份 YAML 不會改變任何合規判定**：判定一律由 `evaluate()` 依 Layer 1／
+Layer 2 執行。唯一的例外是 `隔離綠帶寬度_m`——它是二十六點的法定下限，
+載入時小於 10 即硬錯，因為調小它會產出違法配置。
 
-方位偏好（「鄰既有社區側」）要靠 `Context.anchors` 才能實算。ticket 04 之前
-錨點恆為空，此時退回 YAML 的固定方位，並回傳 `computed=False`——呼叫端必須把
-「此區位為規則而非計算」寫進方案 params。ticket 06 票面明列：
-「無 DEM 時滯洪設施區位採鄰既有排水路側規則，並在輸出載明此為規則非計算」。
+## ★ 2026-09-01（ticket 06R）：「補足比例」策略模型已退場
+
+初版有三個策略（A_公園鄰社區／B_綠帶環繞／C_中央公園），各自帶一組
+`補足比例` 向量，把「湊到 40% 公設」的缺口依比例瓜分給公園／綠地／滯洪，
+並在某項份額小於最小街廓面積時把它重分配掉。
+
+隔離綠帶量化之後這個前提不成立：善化案毗鄰農業區 904.8 m × 10 m ＝ 9,048 ㎡
+＝ 基地 10.70%，**單獨即超過三十六點的 10% 下限**。綠地不是湊出來的，
+是法定義務側先扣的。連帶「份額過小則重分配」也隨之退場——它解決的問題
+（比例份額小於最小街廓面積）只在比例模型下存在。
+
+作廢對象與理由記在 YAML 的 `已作廢` 節，不是只留在 commit 訊息裡。
 """
 from __future__ import annotations
 
@@ -31,6 +40,9 @@ from .seams import VALID_USES, Context, UnknownUseError
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STRATEGY_FILE = REPO_ROOT / "config" / "rules" / "公設配置策略.yaml"
 
+# 二十六點的法定下限。YAML 給的隔離綠帶寬度低於此值即硬錯。
+LEGAL_GREENBELT_MIN_WIDTH_M = 10.0
+
 # 方位名 → 單位向量。「中」為特例：以離基地重心最近者為優先。
 _COMPASS: dict[str, tuple[float, float]] = {
     "北": (0.0, 1.0),
@@ -41,45 +53,60 @@ _COMPASS: dict[str, tuple[float, float]] = {
 }
 
 # 方位偏好 → 可用來實算方向的錨點種類。無對應者恆走退回值。
+#
+# ⚠ 06R 的方位一律優先由**判讀**（04b）決定（排水出口側、隔離綠帶義務側、
+#   既有社區介面都是判讀量得的決定性事實）；本表只是判讀也沒有該項時的第二層。
+#   「鄰既有排水路側」保留在表內是為了相容既有 YAML，但 06R **不使用它**
+#   ——滯洪配置依 `基地判讀規則.yaml` `drainage_outlet`（使用者專業判斷級）
+#   走臨計畫道路側，方向與「鄰既有排水路側」相反。
 _PREF_ANCHOR: dict[str, str | None] = {
     "鄰既有社區側": "既有社區",
-    "鄰既有排水路側": "溝渠",
-    "鄰主要道路側": "既有計畫道路",
+    "鄰既有排水路側": "排水渠道",
+    "鄰主要道路側": "計畫道路",
     "鄰農業區側": None,  # 周邊分區目前只有屬性沒有幾何，無法實算
     "基地重心": None,
 }
 
 
 class StrategyError(ValueError):
-    """配置策略 YAML 有問題。硬錯——靜默修補會讓使用者看不見自己改壞了什麼。"""
+    """配置規則 YAML 有問題。硬錯——靜默修補會讓使用者看不見自己改壞了什麼。"""
 
 
 @dataclass(frozen=True)
-class Placement:
-    """一條配置規則。"""
+class Step:
+    """作業順序的一步。`依據` 會原樣寫進 `Layout.params["作業順序"]`。"""
 
-    use: str
-    方位偏好: str
-    補足比例: float
-    依據: str
-    規則非計算: bool = False
-    警語: str = ""
-
-
-@dataclass(frozen=True)
-class Strategy:
-    id: str
-    名稱: str
-    公設目標比例: dict[str, float]
-    餘裕: float
+    序: int
+    項目: str
+    規則: str
     provenance: str
     依據: str
-    placements: tuple[Placement, ...]
+    附註: tuple[str, ...] = ()
 
-    def target_ratio(self, target_zone: str) -> float:
+
+@dataclass(frozen=True)
+class PlacementParams:
+    """配置參數（數值）。每一項在 YAML 都有獨立的 provenance 與依據欄。"""
+
+    隔離綠帶寬度_m: float
+    隔離綠帶最小可編定面積_m2: float
+    道路層級寬度_m: dict[str, float]
+    街廓目標面積_m2: tuple[float, ...]
+    街廓深度下限_m: float
+    街廓深度上限_m: float
+    出入口位置檔位: tuple[float, ...]
+    鄰里公園最小面積_m2: float
+    滯洪設施最小佔基地比例: float
+    公設目標比例: dict[str, float]
+    公園綠地目標比例: float
+    餘裕: float
+    道路率合理區間: tuple[float, float]
+    provenance: dict[str, str]
+
+    def public_target_ratio(self, target_zone: str) -> float:
         if target_zone not in self.公設目標比例:
             raise StrategyError(
-                f"策略 {self.id} 未定義變更後分區「{target_zone}」的公設目標比例。"
+                f"配置參數未定義變更後分區「{target_zone}」的公設目標比例。"
                 f"已定義：{sorted(self.公設目標比例)}。"
                 "不得以其他分區的值代用——三十四點的門檻依分區而異。"
             )
@@ -96,20 +123,15 @@ class Hygiene:
 
 
 @dataclass(frozen=True)
-class SitingRules:
+class PlacementRules:
     版本: str
     更新日期: str
     hygiene: Hygiene
+    params: PlacementParams
+    steps: tuple[Step, ...]
     方位預設: dict[str, str]
     方位預設_provenance: str
-    strategies: tuple[Strategy, ...]
     source: str
-
-    def strategy(self, sid: str) -> Strategy:
-        for s in self.strategies:
-            if s.id == sid:
-                return s
-        raise StrategyError(f"查無配置策略 {sid!r}；已載入：{[s.id for s in self.strategies]}")
 
 
 def _require(d: dict, key: str, where: str) -> Any:
@@ -118,14 +140,27 @@ def _require(d: dict, key: str, where: str) -> Any:
     return d[key]
 
 
-def load_siting_rules(path: Path | None = None) -> SitingRules:
+def _require_provenance(d: dict, key: str, where: str) -> str:
+    v = d.get(f"{key}_provenance")
+    if not v:
+        raise StrategyError(
+            f"{where} 的 `{key}` 缺 `{key}_provenance`。"
+            "本檔混有法條與設計判斷，缺 provenance 的數值無法判斷改動它是否違法。"
+        )
+    if not d.get(f"{key}_依據"):
+        raise StrategyError(f"{where} 的 `{key}` 缺 `{key}_依據`")
+    return str(v)
+
+
+def load_placement_rules(path: Path | None = None) -> PlacementRules:
     p = Path(path) if path else DEFAULT_STRATEGY_FILE
     if not p.exists():
-        raise StrategyError(f"找不到公設配置策略：{p}")
+        raise StrategyError(f"找不到配置規則：{p}")
     raw = yaml.safe_load(p.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise StrategyError(f"{p} 內容不是對應表")
 
+    # ── 畸零地處理
     h = _require(raw, "畸零地處理", str(p))
     if not h.get("provenance"):
         raise StrategyError("畸零地處理缺 provenance——設計判斷必須標明來源")
@@ -143,6 +178,104 @@ def load_siting_rules(path: Path | None = None) -> SitingRules:
         provenance=str(h["provenance"]),
     )
 
+    # ── 作業順序
+    prog = _require(raw, "作業順序", str(p))
+    steps: list[Step] = []
+    for s in _require(prog, "步驟", "作業順序"):
+        where = f"作業順序第 {s.get('序')} 步（{s.get('項目')}）"
+        for k in ("序", "項目", "規則", "provenance", "依據"):
+            if not s.get(k):
+                raise StrategyError(f"{where} 缺必要欄位 `{k}`")
+        extra = tuple(
+            f"{k}：{v}"
+            for k, v in s.items()
+            if k not in ("序", "項目", "規則", "provenance", "依據")
+        )
+        steps.append(
+            Step(
+                序=int(s["序"]), 項目=str(s["項目"]), 規則=str(s["規則"]),
+                provenance=str(s["provenance"]), 依據=str(s["依據"]), 附註=extra,
+            )
+        )
+    if not steps:
+        raise StrategyError(f"{p} 的 `作業順序.步驟` 為空")
+    if [s.序 for s in steps] != sorted(s.序 for s in steps):
+        raise StrategyError(
+            "作業順序的步驟未依 `序` 遞增排列。★ 這個順序**不可調換**"
+            "（隔離綠帶先扣、出入口再定、路網才畫），排錯了生成器會照錯的順序做。"
+        )
+
+    # ── 配置參數
+    q = _require(raw, "配置參數", str(p))
+    prov: dict[str, str] = {}
+    for key in (
+        "隔離綠帶寬度_m", "隔離綠帶最小可編定面積_m2", "道路層級寬度_m",
+        "街廓目標面積_m2", "街廓深度上下限_m", "出入口位置檔位",
+        "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例", "公設目標比例",
+        "公園綠地目標比例", "餘裕", "道路率合理區間",
+    ):
+        _require(q, key, "配置參數")
+        prov[key] = _require_provenance(q, key, "配置參數")
+
+    gb_w = float(q["隔離綠帶寬度_m"])
+    if gb_w < LEGAL_GREENBELT_MIN_WIDTH_M:
+        raise StrategyError(
+            f"隔離綠帶寬度 {gb_w:g} m 小於審議規範二十六點的法定下限 "
+            f"{LEGAL_GREENBELT_MIN_WIDTH_M:g} m。"
+            "★ 本項不是設計判斷，是法條：調小它會讓生成器產出**違法**的配置，"
+            "而三個比例（三十四／三十六）照樣算得出來、Gate 也不會指向這裡。"
+        )
+
+    tiers = {str(k): float(v) for k, v in q["道路層級寬度_m"].items()}
+    from .subdivide import TIER_ORDER
+
+    missing = [t for t in TIER_ORDER if t not in tiers]
+    if missing:
+        raise StrategyError(
+            f"道路層級寬度_m 缺 {missing}；必須齊備 {list(TIER_ORDER)}。"
+            "缺一層等於那個層級不存在，而「道路層級真的形成」是本票的驗收條件。"
+        )
+    if not (tiers["主要道路"] > tiers["次要道路"] >= tiers["服務道路"]):
+        raise StrategyError(
+            f"道路層級寬度必須遞減（主 > 次 ≥ 服），實得 {tiers}。"
+            "層級寬度不遞減時，寬度分布無法用來驗證層級有沒有形成"
+            "（初版的失效正是「層級按遞迴深度給，實際上沒有形成」）。"
+        )
+
+    depths = [float(x) for x in q["街廓深度上下限_m"]]
+    if len(depths) != 2 or depths[0] >= depths[1]:
+        raise StrategyError(f"街廓深度上下限_m 必須是 [下限, 上限] 且下限 < 上限，實得 {depths}")
+    rr = [float(x) for x in q["道路率合理區間"]]
+    if len(rr) != 2 or rr[0] >= rr[1]:
+        raise StrategyError(f"道路率合理區間必須是 [下限, 上限] 且下限 < 上限，實得 {rr}")
+    entries = tuple(float(x) for x in q["出入口位置檔位"])
+    if not entries or any(not (0.0 < t < 1.0) for t in entries):
+        raise StrategyError(
+            f"出入口位置檔位必須落在 (0, 1) 開區間內，實得 {list(entries)}。"
+            "0 與 1 是臨路段的端點，出入口會貼在介面轉角上。"
+        )
+    blocks = tuple(float(x) for x in q["街廓目標面積_m2"])
+    if not blocks or any(b <= 0 for b in blocks):
+        raise StrategyError(f"街廓目標面積_m2 必須為正，實得 {list(blocks)}")
+
+    params = PlacementParams(
+        隔離綠帶寬度_m=gb_w,
+        隔離綠帶最小可編定面積_m2=float(q["隔離綠帶最小可編定面積_m2"]),
+        道路層級寬度_m=tiers,
+        街廓目標面積_m2=blocks,
+        街廓深度下限_m=depths[0],
+        街廓深度上限_m=depths[1],
+        出入口位置檔位=entries,
+        鄰里公園最小面積_m2=float(q["鄰里公園最小面積_m2"]),
+        滯洪設施最小佔基地比例=float(q["滯洪設施最小佔基地比例"]),
+        公設目標比例={str(k): float(v) for k, v in q["公設目標比例"].items()},
+        公園綠地目標比例=float(q["公園綠地目標比例"]),
+        餘裕=float(q["餘裕"]),
+        道路率合理區間=(rr[0], rr[1]),
+        provenance=prov,
+    )
+
+    # ── 方位預設
     az = _require(raw, "方位預設", str(p))
     if not az.get("provenance"):
         raise StrategyError("方位預設缺 provenance")
@@ -151,68 +284,14 @@ def load_siting_rules(path: Path | None = None) -> SitingRules:
         if v not in _COMPASS:
             raise StrategyError(f"方位預設 {k} 的退回方位 {v!r} 不是 {sorted(_COMPASS)} 之一")
 
-    strategies: list[Strategy] = []
-    for s in _require(raw, "配置策略", str(p)):
-        sid = _require(s, "id", "配置策略")
-        where = f"配置策略 {sid}"
-        if not s.get("provenance"):
-            raise StrategyError(f"{where} 缺 provenance——設計判斷必須標明來源，不得與法條混淆")
-        placements: list[Placement] = []
-        total = 0.0
-        for item in _require(s, "配置", where):
-            use = _require(item, "用地", where)
-            if use not in VALID_USES:
-                raise UnknownUseError(
-                    f"{where} 的用地 {use!r} 不在 VALID_USES。合法值：{sorted(VALID_USES)}。"
-                    "新增類別請同時更新 VALID_USES 與 metrics.py 的分類集合，"
-                    "否則該用地會從比例分子中消失。"
-                )
-            pref = _require(item, "方位偏好", where)
-            if pref not in _PREF_ANCHOR:
-                raise StrategyError(
-                    f"{where} 的方位偏好 {pref!r} 未定義；已支援：{sorted(_PREF_ANCHOR)}"
-                )
-            share = float(_require(item, "補足比例", where))
-            total += share
-            placements.append(
-                Placement(
-                    use=use,
-                    方位偏好=pref,
-                    補足比例=share,
-                    依據=str(item.get("依據", "")),
-                    規則非計算=bool(item.get("規則非計算", False)),
-                    警語=str(item.get("⚠", "")),
-                )
-            )
-        # 不自動正規化。和不為 1 通常是漏改了一條，靜默正規化會讓錯誤消失無蹤。
-        if abs(total - 1.0) > 1e-9:
-            raise StrategyError(
-                f"{where} 的補足比例總和為 {total}，必須恰為 1.0。"
-                "本產線不自動正規化：和不為 1 多半是漏改一條，"
-                "自動修正會讓那個錯誤永遠不被發現。"
-            )
-        strategies.append(
-            Strategy(
-                id=sid,
-                名稱=str(s.get("名稱", sid)),
-                公設目標比例={str(k): float(v) for k, v in _require(s, "公設目標比例", where).items()},
-                餘裕=float(s.get("餘裕", 0.0)),
-                provenance=str(s["provenance"]),
-                依據=str(s.get("依據", "")),
-                placements=tuple(placements),
-            )
-        )
-
-    if not strategies:
-        raise StrategyError(f"{p} 未定義任何配置策略")
-
-    return SitingRules(
+    return PlacementRules(
         版本=str(raw.get("版本", "")),
         更新日期=str(raw.get("更新日期", "")),
         hygiene=hygiene,
+        params=params,
+        steps=tuple(steps),
         方位預設=az_map,
         方位預設_provenance=str(az["provenance"]),
-        strategies=tuple(strategies),
         source=str(p),
     )
 
@@ -229,10 +308,27 @@ class Direction:
     computed: bool
 
 
-def resolve_direction(
-    pref: str, site_geom: BaseGeometry, context: Context | None, rules: SitingRules
+def direction_towards(
+    site_geom: BaseGeometry, target: tuple[float, float], basis: str
 ) -> Direction:
-    """把方位偏好化為單位向量。
+    """自基地重心指向一個**判讀量得**的位置。`computed=True`。
+
+    06R 的公設區位主要走這一條：排水出口側（＝主要臨路段中點）、
+    既有社區側（＝既有社區介面中點或既有街道端頭）都是判讀的決定性事實，
+    不是方位預設表的退回值。
+    """
+    c = site_geom.centroid
+    dx, dy = target[0] - c.x, target[1] - c.y
+    n = math.hypot(dx, dy)
+    if n <= 1e-9:
+        return Direction(vector=(0.0, 0.0), basis=basis + "（與基地重心重合，視為置中）", computed=True)
+    return Direction(vector=(dx / n, dy / n), basis=basis, computed=True)
+
+
+def resolve_direction(
+    pref: str, site_geom: BaseGeometry, context: Context | None, rules: PlacementRules
+) -> Direction:
+    """把方位偏好化為單位向量（第二層：判讀沒有該項時才用）。
 
     有錨點就從基地重心指向最近的同類錨點（實算）；沒有就退回 YAML 的固定方位，
     並把 `computed=False` 一路帶到方案 params。
@@ -268,7 +364,7 @@ def resolve_direction(
         raise StrategyError(f"方位偏好 {pref!r} 既無錨點可實算，方位預設表也未定義退回值")
     return Direction(
         vector=_COMPASS[fallback],
-        basis=f"{pref}：無錨點資料，依方位預設表退回「{fallback}」——★規則推定，非計算",
+        basis=f"{pref}：無判讀亦無錨點資料，依方位預設表退回「{fallback}」——★規則推定，非計算",
         computed=False,
     )
 
@@ -295,13 +391,15 @@ def rank_blocks(blocks: Sequence[Polygon], site_geom: BaseGeometry, d: Direction
 
 
 __all__ = [
-    "Placement",
-    "Strategy",
+    "Step",
+    "PlacementParams",
     "Hygiene",
-    "SitingRules",
+    "PlacementRules",
     "StrategyError",
     "Direction",
-    "load_siting_rules",
+    "LEGAL_GREENBELT_MIN_WIDTH_M",
+    "load_placement_rules",
+    "direction_towards",
     "resolve_direction",
     "rank_blocks",
     "DEFAULT_STRATEGY_FILE",

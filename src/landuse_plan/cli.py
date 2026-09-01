@@ -10,7 +10,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from .generate import GenerationError
+from .generate import AccessRequiredError, GenerationError
 from .paths import DataPathError
 from .pipeline import plan_case
 
@@ -27,25 +27,47 @@ def main(argv: list[str] | None = None) -> int:
         "--substitute-land-m2", type=float, default=0.0, help="代用地面積（位於申請範圍外）"
     )
     # ── 生成參數（spec User Story 19：調整生成參數而不用改程式）
+    #
+    # ★ ticket 06R 換掉了掃描維度。舊旗標 `--block-depths`（街廓目標深度）與
+    #   `--road-tiers`（道路層級寬度檔位）已移除：它們是「對最小外接矩形遞迴切分」
+    #   這個**被使用者否決的骨幹**的參數，不是可調參數。道路層級寬度改為單一組，
+    #   登錄在 `config/rules/公設配置策略.yaml`（要改用 --siting-rules 換整份 YAML）。
     ap.add_argument(
-        "--block-depths",
+        "--entry-positions",
         default=None,
-        help="街廓目標深度檔位，逗號分隔（例：26,35）。撞到「路網無交叉」時調這個",
+        metavar="0.3,0.5,0.7",
+        help="出入口沿主要臨路段的位置比例檔位，逗號分隔，須落在 (0,1) 開區間。"
+        "撞到「出入口位置拉不出主要道路」時調這個",
     )
     ap.add_argument(
-        "--road-tiers",
-        action="append",
+        "--road-forms",
         default=None,
-        metavar="主,次,服",
-        help="道路層級寬度，可重複給多組（例：--road-tiers 20,12,8 --road-tiers 12,10,8）",
+        metavar="單一脊線,環路",
+        help="主要道路型式檔位，逗號分隔（單一脊線／環路）",
     )
     ap.add_argument(
-        "--strategy",
-        action="append",
+        "--block-areas",
         default=None,
-        help="只跑指定的公設配置策略 id，可重複給（預設全跑）",
+        metavar="7000,11000",
+        help="街廓目標**面積**檔位（平方公尺），逗號分隔。"
+        "撞到「路網無交叉」或道路率偏低時調這個（改小可排出更多分支）",
     )
-    ap.add_argument("--siting-rules", default=None, help="改用另一份公設配置策略 YAML")
+    ap.add_argument(
+        "--park-positions",
+        default=None,
+        metavar="鄰既有社區,中央",
+        help="鄰里公園位置檔位，逗號分隔（鄰既有社區／中央）",
+    )
+    ap.add_argument(
+        "--assume-access",
+        default=None,
+        metavar="方位",
+        help="★ **宣告**假設出入口方位（北／東北／東…），僅供合成基地測試。"
+        "生成器在無有效臨路段時**硬錯**（判讀層可以降級留痕，生成器不能在不知道"
+        "出入口在哪的情況下配置路網）；本旗標是唯一的宣告式逃生門，"
+        "會寫進方案 params 與 run_state，並標明輸出不得送審",
+    )
+    ap.add_argument("--siting-rules", default=None, help="改用另一份配置規則 YAML")
     ap.add_argument(
         "--substitute-land-ratio",
         type=float,
@@ -133,22 +155,22 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     gen_params: dict = {}
-    if args.block_depths:
-        gen_params["block_depths_m"] = [float(x) for x in args.block_depths.split(",") if x.strip()]
-    if args.road_tiers:
-        tiers = []
-        for spec in args.road_tiers:
-            widths = tuple(float(x) for x in spec.split(",") if x.strip())
-            if not widths:
-                print(f"[錯誤] --road-tiers {spec!r} 解析不出寬度", file=sys.stderr)
-                return 2
-            name = "主" + "次".join([f"{widths[0]:g}"]) if len(widths) == 1 else (
-                f"主{widths[0]:g}次{widths[1]:g}服{widths[-1]:g}"
-            )
-            tiers.append((name, widths))
-        gen_params["road_tiers"] = tiers
-    if args.strategy:
-        gen_params["strategy_ids"] = list(args.strategy)
+    if args.entry_positions:
+        gen_params["entry_positions"] = [
+            float(x) for x in args.entry_positions.split(",") if x.strip()
+        ]
+    if args.road_forms:
+        gen_params["road_forms"] = [x.strip() for x in args.road_forms.split(",") if x.strip()]
+    if args.block_areas:
+        gen_params["block_areas_m2"] = [
+            float(x) for x in args.block_areas.split(",") if x.strip()
+        ]
+    if args.park_positions:
+        gen_params["park_positions"] = [
+            x.strip() for x in args.park_positions.split(",") if x.strip()
+        ]
+    if args.assume_access:
+        gen_params["assumed_access"] = args.assume_access
     if args.siting_rules:
         gen_params["siting_rules_path"] = Path(args.siting_rules)
 
@@ -175,6 +197,11 @@ def main(argv: list[str] | None = None) -> int:
     except DataPathError as e:
         print(f"[硬停] {e}", file=sys.stderr)
         return 2
+    except AccessRequiredError as e:
+        # ★ 與「所有候選都被淘汰」不是同一件事：這是**配置的前提不成立**
+        #   （不知道出入口在哪）。混為一句話會讓使用者去調參數，而參數沒有問題。
+        print(f"[硬錯・無有效臨路段] {e}", file=sys.stderr)
+        return 4
     except GenerationError as e:
         # 訊息內含淘汰統計與可直接照做的參數建議
         print(f"[生不出候選] {e}", file=sys.stderr)

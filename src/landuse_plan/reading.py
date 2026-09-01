@@ -47,7 +47,7 @@ from pathlib import Path
 import geopandas as gpd
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import nearest_points, unary_union
+from shapely.ops import linemerge, nearest_points, unary_union
 
 from .context import (
     _CHANNEL_CLASS_FIELDS,
@@ -471,6 +471,7 @@ def measure_frontages(
                 road_width_min_m=f.road_width_min_m,
                 road_width_max_m=f.road_width_max_m,
                 road_width_dispersed=f.road_width_dispersed,
+                boundary=f.boundary,
             )
         )
     measured = sum(f.length_m for f in out)
@@ -521,6 +522,7 @@ def _frontages_for_ring(
                 "length_m": seg.length,
                 "mid": (mid.x, mid.y),
                 "width": width,
+                "seg": seg,
             }
         )
 
@@ -530,11 +532,12 @@ def _frontages_for_ring(
             g = groups[-1]
         else:
             groups.append({"kind": s["kind"], "zone": s["zone"], "length_m": 0.0,
-                           "segs": 0, "pts": [], "widths": []})
+                           "segs": 0, "pts": [], "widths": [], "lines": []})
             g = groups[-1]
         g["length_m"] += s["length_m"]
         g["segs"] += 1
         g["pts"].append(s["mid"])
+        g["lines"].append(s["seg"])
         if s["width"] is not None:
             g["widths"].append(s["width"])
 
@@ -544,6 +547,10 @@ def _frontages_for_ring(
         groups[0]["segs"] += tail["segs"]
         groups[0]["pts"] = tail["pts"] + groups[0]["pts"]
         groups[0]["widths"] = tail["widths"] + groups[0]["widths"]
+        # ★ 線也要一起接回，且順序必須是「尾段在前」——`linemerge` 只有在相鄰
+        #   端點真的相接時才會併成一條，順序錯了會得到兩條 LineString，
+        #   而 06R 拿它去沿線取出入口位置時，比例位置就會落在錯的地方。
+        groups[0]["lines"] = tail["lines"] + groups[0]["lines"]
 
     out: list[Frontage] = []
     for g in groups:
@@ -571,6 +578,7 @@ def _frontages_for_ring(
                 road_width_min_m=wmin,
                 road_width_max_m=wmax,
                 road_width_dispersed=dispersed,
+                boundary=linemerge(g["lines"]) if g["lines"] else None,
             )
         )
     return out
@@ -1178,13 +1186,20 @@ def reading_to_dict(reading: SiteReading, *, with_geometry: bool = True) -> dict
     （只留決定性事實的純量，不塞 WKT）。"""
 
     def frontage(f: Frontage) -> dict:
-        return {
+        d = {
             "介面": f.kind, "分區": f.zone, "長度_m": f.length_m,
             "佔周長": f.perimeter_share, "方位": f.compass, "方位角": f.bearing_deg,
             "中點": list(f.mid), "段數": f.segment_count,
             "路寬_m": f.road_width_m, "路寬最小_m": f.road_width_min_m,
             "路寬最大_m": f.road_width_max_m, "路寬離散": f.road_width_dispersed,
         }
+        # ★ 介面的邊界線幾何只在 with_geometry 時序列化，但**續跑必須帶著它**：
+        #   少了它，續跑時 06R 拿到的臨路段沒有線，出入口就無處可開、綠帶無處可劃
+        #   ——會退化成「硬錯：無有效臨路段」，而真正的原因是 checkpoint 掉了一個欄位。
+        #   run_state 那份（with_geometry=False）不塞 WKT，它只是給人看的。
+        if with_geometry:
+            d["邊界_wkt"] = f.boundary.wkt if f.boundary is not None else None
+        return d
 
     out: dict = {
         "基地面積_m2": reading.site_area_m2,
@@ -1246,12 +1261,16 @@ def write_reading_json(path: Path, reading: SiteReading) -> Path:
 
 
 def _frontage_from_dict(d: dict) -> Frontage:
+    from shapely import wkt as _w
+
+    bw = d.get("邊界_wkt")
     return Frontage(
         kind=d["介面"], zone=d["分區"], length_m=d["長度_m"],
         perimeter_share=d["佔周長"], compass=d["方位"], bearing_deg=d["方位角"],
         mid=tuple(d["中點"]), segment_count=d["段數"],
         road_width_m=d.get("路寬_m"), road_width_min_m=d.get("路寬最小_m"),
         road_width_max_m=d.get("路寬最大_m"), road_width_dispersed=bool(d.get("路寬離散")),
+        boundary=_w.loads(bw) if bw else None,
     )
 
 
