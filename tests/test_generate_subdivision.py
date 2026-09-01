@@ -195,6 +195,25 @@ def test_侵蝕不得誤殺真正臨路的街廓():
     assert frontage_length(blk, road) > MIN_FRONTAGE_M
 
 
+def test_探針必須外脹出探測距離():
+    """★ 偽陰性方向的防線：街廓與道路是互補的差集產物，理論上共用邊座標完全相同，
+    但道路面在配置前後是兩次獨立的 difference，共用邊差到 1e-13，
+    「線落在多邊形邊界上」的交集就回傳空集——實測：一塊公園配置時通過臨路檢查，
+    輸出後量到 0.00 公尺。
+
+    這條斷言探針的**契約**：它必須嚴格包住道路並向外脹出探測距離。
+    只斷言「某個街廓量得到臨路」是不夠的——共用邊恰好精確時那條也會綠。
+    """
+    road = box(0, 0, 100, 8.0)
+    probe = road_probe(road)
+    assert probe.contains(road), "探針必須包住整條道路"
+    外側 = Point(50, 8.0 + 0.02)  # 在道路外 2 公分（小於 _FRONTAGE_PROBE_M）
+    assert not road.contains(外側)
+    assert probe.contains(外側), (
+        "探針沒有向外脹出探測距離：共用邊差 1e-13 時就會量到 0.00 公尺（偽陰性）"
+    )
+
+
 def test_探針可預先算好重複使用():
     """量很多塊街廓時 probe 只算一次；兩種呼叫法必須給相同答案。"""
     road = box(0, 0, 100, 10)

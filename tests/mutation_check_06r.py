@@ -1,0 +1,376 @@
+# -*- coding: utf-8 -*-
+"""ticket 06R 的**反轉測試（mutation）檢查器**——把機制改壞，確認測試會紅。
+
+CLAUDE.md 五之一節的追加規則 3：「反轉檢查要用程式跑，不是用腦補。」這支腳本就是
+那條規則的執行體。ticket 04b 用它抓到 **7 條**自己寫的守不到東西的斷言——而那 7 條
+在寫的當下作者都「想過反轉會紅」。腦補的命中率不夠。
+
+本票的動機更直接：初版 06 的三個自陳修好的無聲錯誤（累計目標、份額重分配、
+細絲侵蝕），突變測試證明**全部改回去 104 條測試依然全綠**。
+「我補了護欄」若沒有能紅的測試，等於沒補。
+
+用法（worktree 根目錄）：
+
+    python -X utf8 tests/mutation_check_06r.py            # 全部
+    python -X utf8 tests/mutation_check_06r.py 12 13 14   # 只跑指定編號
+
+每個 case ＝（說明、檔案、要被替換的原字串、替換成什麼、該測試）。腳本會逐個
+套用突變 → 只跑那一條測試 → **在 finally 裡還原原檔**。全部突變都必須讓對應測試
+變紅（RED）；出現 GREEN 就是那條測試守不到它宣稱要守的東西。
+
+⚠ 本腳本**會暫時改寫 `src/landuse_plan/` 與 `config/rules/` 下的檔案**。
+  還原寫在 `finally` 裡，正常中斷（Ctrl-C）也會還原；但若程序被強殺，
+  請先 `git status` 確認沒有殘留。
+⚠ 定位字串命中次數不是 1 時會印 SKIP 並計為失敗——那代表原始碼已改動，
+  該 case 的定位需要跟著更新（不是可以忽略的雜訊）。
+
+★ 本檔刻意**不叫** `test_*.py`：它不是測試，pytest 不會收集它。
+"""
+from __future__ import annotations
+
+import io
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src" / "landuse_plan"
+RULES = ROOT / "config" / "rules" / "公設配置策略.yaml"
+T = "tests/test_generate_06r.py::"
+G = "tests/test_generate_subdivision.py::"
+
+CASES = [
+
+    # ── ① 無有效臨路段必須硬錯（與判讀層刻意不同的那一道門檻）
+    ("生成器不硬錯，改成靜默略過出入口", SRC / "generate.py",
+     "    raise AccessRequiredError(\n        \"生成器硬錯：無有效臨路段，無從配置路網。\\n\"",
+     "    raise GenerationError(\n        \"生成器硬錯：無有效臨路段，無從配置路網。\\n\"",
+     T + "test_未判讀即生成必須硬錯"),
+    ("硬錯訊息不指出法源與規則檔", SRC / "generate.py",
+     "        \"  依據：`config/rules/基地判讀規則.yaml`「出入口」（法條級，審議規範十四點）\"",
+     "        \"  依據：（略）\"",
+     T + "test_未判讀即生成必須硬錯"),
+    ("判讀已執行與未判讀的原因不分開", SRC / "generate.py",
+     '        why = "判讀已執行，但**查無臨計畫道路之邊界段**"',
+     '        why = "本次未進行基地周邊條件判讀"',
+     T + "test_判讀已執行但查無臨路段仍須硬錯"),
+    ("臨路段過短也接受", SRC / "generate.py",
+     "        if line is not None and line.length >= MIN_ENTRANCE_M:\n            note = \"\"",
+     "        if line is not None:\n            note = \"\"",
+     T + "test_臨路段過短視為無有效臨路段"),
+    ("宣告假設出入口不留痕（params 不標記）", SRC / "generate.py",
+     '        "出入口_為宣告假設": access.assumed,',
+     '        "出入口_為宣告假設": False,',
+     T + "test_宣告假設出入口必須全程留痕且標明不得送審"),
+    ("宣告假設出入口不警示輸出不得送審", SRC / "generate.py",
+     '            "★★ 本次以**宣告的假設出入口**生成（非判讀量得）：輸出不得用於送審。"',
+     '            "本次以宣告的出入口生成。"',
+     T + "test_宣告假設出入口必須全程留痕且標明不得送審"),
+
+    # ── ② 隔離綠帶（法條級，二十六點）
+    ("綠帶義務側擴大到既有社區（義務算大）", SRC / "generate.py",
+     "    for f in reading.greenbelt_frontages:\n        if f.boundary is None:",
+     "    for f in list(reading.greenbelt_frontages) + [\n"
+     "        x for x in reading.frontages if x.kind == '既有社區'\n"
+     "    ]:\n        if f.boundary is None:",
+     T + "test_隔離綠帶只在毗鄰農業區之邊界_不是全周界"),
+    ("綠帶寬度改成 5 公尺（法定下限的一半）", RULES,
+     "  隔離綠帶寬度_m: 10.0", "  隔離綠帶寬度_m: 5.0",
+     T + "test_隔離綠帶沿農業區介面且逐段內向寬度不小於十公尺"),
+    ("拿掉綠帶寬度的法定下限檢查", SRC / "siting.py",
+     "    if gb_w < LEGAL_GREENBELT_MIN_WIDTH_M:", "    if False:",
+     T + "test_隔離綠帶寬度低於法定下限必須硬錯"),
+    ("綠帶不逐段量內向寬度（只回 None）", SRC / "generate.py",
+     "        min_inward_width_m=round(min(widths), 2) if widths else None,",
+     "        min_inward_width_m=None,",
+     T + "test_隔離綠帶沿農業區介面且逐段內向寬度不小於十公尺"),
+    ("綠帶未覆蓋的抽樣點不計數", SRC / "generate.py",
+     "            if seg is None or seg.length < 1e-6:\n                uncovered += 1",
+     "            if seg is None or seg.length < 1e-6:\n                pass",
+     T + "test_綠帶未覆蓋的義務側段落必須計數並留痕"),
+    ("綠帶套用最小街廓寬度（法定義務被工程門檻吃掉）", SRC / "generate.py",
+     "        (keep if p.area >= min_area else dropped).append(p)",
+     "        (keep if p.area >= min_area and has_min_width(p, 12.0) else dropped).append(p)",
+     T + "test_隔離綠帶不得套用最小街廓寬度而被剔除"),
+    ("綠帶不編為綠地，改編為道路", SRC / "generate.py",
+     '        parcels.append(Parcel(use="綠地", geom=g, area_m2=g.area))',
+     '        parcels.append(Parcel(use="道路用地", geom=g, area_m2=g.area))',
+     T + "test_隔離綠帶編為綠地並計入三十六點分子"),
+    ("判讀缺邊界線幾何時靜默不留痕", SRC / "generate.py",
+     '            notes=("⚠ 隔離綠帶義務側缺邊界線幾何，未劃設。請重跑判讀（勿沿用舊 checkpoint）。",),',
+     "            notes=(),",
+     T + "test_判讀缺邊界線幾何時不得靜默不劃綠帶"),
+
+    # ── 弦 → 弧（本票踩過的第一個量法錯誤）
+    ("出入口沿用判讀的弦線，不換成真實弧線", SRC / "generate.py",
+     "        arc = ring_arc_of(site.geom, f.boundary)\n"
+     "        line = _longest_line(arc if arc is not None else f.boundary)",
+     "        arc = None\n        line = _longest_line(f.boundary)",
+     T + "test_以弦線量出入口會低估至法定下限以下"),
+    ("弧線重建把 substring 換成弦（等於不重建）", SRC / "generate.py",
+     "                if b >= a:\n                    seg = substring(ring, a, b)",
+     "                if b >= a:\n                    seg = LineString([ring.interpolate(a), ring.interpolate(b)])",
+     T + "test_判讀的弦線必須換成基地邊界的真實弧線"),
+    ("綠帶沿用弦線劃帶（法定面積系統性少算）", SRC / "generate.py",
+     "        arc = ring_arc_of(site_geom, f.boundary)\n        src = arc if arc is not None else f.boundary",
+     "        src = f.boundary",
+     T + "test_隔離綠帶沿弧線劃設_用弦線會少算法定面積"),
+
+    # ── 探針（本票踩過的第二個量法錯誤：幻影臨路）
+    ("交付的出入口接觸長度直接取交集（把公分級細絲算成接觸）", SRC / "generate.py",
+     "        getattr(access.line.intersection(road_probe(road_final)), \"length\", 0.0)",
+     "        getattr(access.line.intersection(road_final), \"length\", 0.0)",
+     T + "test_出入口與主要道路連通至臨路段"),
+    ("臨路探針關掉侵蝕（幻影臨路）", SRC / "subdivide.py",
+     "    cleaned = road.buffer(-trace_m)", "    cleaned = road.buffer(-0.0)",
+     G + "test_關掉侵蝕就會量出幻影臨路"),
+    ("臨路探針關掉外脹（偽陰性）", SRC / "subdivide.py",
+     "    return cleaned.buffer(trace_m + probe_m)", "    return cleaned.buffer(trace_m)",
+     G + "test_探針必須外脹出探測距離"),
+
+    # ── ③ 路網：層級、連通性、剪枝後只剩主軸
+    ("剪枝後只剩主軸也放行（★ 本票實測抓到的無聲退化）", SRC / "generate.py",
+     '    if not any(a.tier == "次要道路" for a in axes):',
+     "    if False:",
+     T + "test_剪枝後只剩主軸必須淘汰_一條路不是路網"),
+    ("路網無交叉的診斷誤指為凹形", SRC / "generate.py",
+     '            "路網無交叉（剪枝後只剩主軸，沒有任何次要道路分支）："',
+     '            "道路網不連通（凹形基地使部分軸線落空）："',
+     T + "test_剪枝後只剩主軸必須淘汰_一條路不是路網"),
+    ("層級面積改成各層 buffer 面積相加（交叉口重複計入）", SRC / "subdivide.py",
+     "            if claimed is not None and not claimed.is_empty:\n                g = g.difference(claimed)",
+     "            if False:\n                g = g.difference(claimed)",
+     G + "test_層級面積之和恆等於道路面積"),
+    ("主要道路自身連通性不檢查", SRC / "subdivide.py",
+     "    p_parts = [p for p in parts_of(primary_geom) if p.area > min_part_area_m2]",
+     "    p_parts = [primary_geom]",
+     G + "test_主要道路自身不連續會被回報"),
+    ("道路層級寬度全部壓在法定下限 8 公尺", RULES,
+     "    主要道路: 15.0\n    次要道路: 10.0\n    服務道路: 8.0",
+     "    主要道路: 8.0\n    次要道路: 8.0\n    服務道路: 8.0",
+     T + "test_道路層級真的形成且寬度分布可驗證"),
+    ("拿掉層級寬度必須遞減的檢查", SRC / "siting.py",
+     '    if not (tiers["主要道路"] > tiers["次要道路"] >= tiers["服務道路"]):',
+     "    if False:",
+     T + "test_道路層級寬度不遞減必須硬錯"),
+    ("主要道路改用最窄的層級寬度（層級不形成）", SRC / "generate.py",
+     '            line=to_world(spine), width_m=tiers["主要道路"], tier="主要道路",',
+     '            line=to_world(spine), width_m=tiers["服務道路"], tier="主要道路",',
+     T + "test_道路層級真的形成且寬度分布可驗證"),
+    ("軸線裁切改用整條 intersection（多段相加）", SRC / "subdivide.py",
+     "    return min(cands, key=lambda c: (round(c.distance(near), 6), -round(c.length, 6)))",
+     "    return max(cands, key=lambda c: round(c.length, 6))",
+     G + "test_軸線裁切只取含起點的那一段連續截線"),
+    ("次要道路只佈在主軸射程內（射程外不切分）", SRC / "generate.py",
+     "        x = minx + span_x * i / m",
+     "        x = xa + L * i / m",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[L形]"),
+    ("環路的放射間距改按環線長度算（少算三倍條數）", SRC / "generate.py",
+     "    m = max(2, round(band_mid_len / a))", "    m = max(2, round(ring.length / a))",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[方整]"),
+
+    # ── ④ 滯洪：反向規則
+    ("滯洪改配鄰既有排水路側（★ 已作廢的反向規則）", SRC / "generate.py",
+     "    d_det = direction_towards(\n        site_geom, access.frontage.mid if access.frontage is not None else (entry.x, entry.y),",
+     "    _dr = next((c for c in (reading.channels if reading else ()) if c.kind == '排水渠道'), None)\n"
+     "    d_det = direction_towards(\n"
+     "        site_geom, (_dr.geom.centroid.x, _dr.geom.centroid.y) if _dr is not None else "
+     "(access.frontage.mid if access.frontage is not None else (entry.x, entry.y)),",
+     T + "test_滯洪不得配到排水渠道側_那是已作廢的反向規則"),
+    ("滯洪依據不點名 drainage_outlet 與已作廢的舊規則", SRC / "generate.py",
+     '            "★ 初版規則「滯洪設施配鄰既有排水路側」**方向相反，已作廢**"',
+     '            "（略）"',
+     T + "test_滯洪不得配到排水渠道側_那是已作廢的反向規則"),
+    ("滯洪聲明只提區位、不提面積是殘額", SRC / "generate.py",
+     '            f"面積 {max(det_residual, det_min):,.0f} ㎡ 是「公設目標扣除隔離綠帶、道路、"\n'
+     '            f"鄰里公園後的**殘額**」"',
+     '            f"面積 {max(det_residual, det_min):,.0f} ㎡。"',
+     T + "test_滯洪聲明須同時涵蓋區位與面積"),
+    ("滯洪聲明不點名二十二之一", SRC / "generate.py",
+     '            + "，**與 100 年重現期逕流量無關，不得視為已檢核審議規範二十二之一**。"',
+     '            + "。"',
+     T + "test_滯洪聲明須同時涵蓋區位與面積"),
+    ("滯洪預設改標地下式（面積全額計入三十六點分子）", SRC / "generate.py",
+     '    for use, want, d in (("滯洪池", det_area, d_det),):',
+     '    for use, want, d in (("公園兼滯洪池", det_area, d_det),):',
+     T + "test_滯洪預設地面式且不計入三十六點分子"),
+    ("滯洪殘額改用公園的**目標**面積而非實得面積", SRC / "generate.py",
+     "    det_residual = inrange_ratio * site_area - public_now - park_actual",
+     "    det_residual = inrange_ratio * site_area - public_now - park_area",
+     T + "test_公園實得面積不足時滯洪殘額必須據實重算"),
+
+    # ── ⑥ 鄰里公園
+    # ★ 忠實還原修法前的行為：舊迴圈遇到「比缺口小的街廓」會整塊拿走再繼續累加，
+    #   公園因此配成 3,996 ㎡ ＋ 294 ㎡ 兩塊。
+    ("鄰里公園改回累加（比缺口小的街廓整塊拿走再繼續）", SRC / "generate.py",
+     "        if blk.area <= park_area + _AREA_EPS:\n            continue",
+     "        if blk.area <= park_area + _AREA_EPS:\n"
+     "            assigned.append((\"公園\", blk))\n"
+     "            available.remove(blk)\n"
+     "            park_area -= blk.area\n"
+     "            continue",
+     T + "test_鄰里公園為一塊集中而非散開"),
+    ("鄰里公園最小量體門檻拿掉", SRC / "generate.py",
+     "    park_area = max(park_need, P.鄰里公園最小面積_m2)",
+     "    park_area = park_need",
+     T + "test_鄰里公園達最小可用量體"),
+    ("公園位置檔位失效（兩檔都置中）", SRC / "generate.py",
+     '    if position == "中央":', "    if True:",
+     T + "test_鄰里公園位置檔位真的改變位置"),
+    ("公園的既有社區側改走方位預設表（不用判讀）", SRC / "generate.py",
+     "        comm = [f for f in reading.frontages if f.kind == \"既有社區\" and f.length_m > 0]",
+     "        comm = []",
+     T + "test_判讀有社區介面時區位是實算而非規則推定"),
+    ("無社區介面時不退回街道端頭", SRC / "generate.py",
+     "        if reading.street_ends:\n            e = min(reading.street_ends,",
+     "        if False:\n            e = min(reading.street_ends,",
+     T + "test_鄰既有社區側無社區介面時退回街道端頭再退回方位預設"),
+
+    # ── ⑤⑦ 街廓、逐零件、面積閉合
+    ("逐零件判定改成對整個幾何判定（多零件只要一個夠寬就過）", SRC / "generate.py",
+     "        return all(\n"
+     "            pp.area >= min_area and has_min_width(pp, min_width) and road_frontage_ok(pp)\n"
+     "            for pp in parts\n"
+     "        )",
+     "        return b.area >= min_area and has_min_width(b, min_width) and road_frontage_ok(b)",
+     T + "test_逐零件判定_交付宗地不含一維幾何與次門檻碎塊[L形]"),
+    ("取出塊不要求是單一多邊形", SRC / "generate.py",
+     "        if single_part and (len(parts) != 1 or g.geom_type != \"Polygon\"):",
+     "        if False:",
+     G + "test_取塊必須是單一多邊形"),
+    ("可建築街廓不檢查臨路（交付未臨路的住宅區）", SRC / "generate.py",
+     "            pp.area >= min_area and has_min_width(pp, min_width) and road_frontage_ok(pp)",
+     "            pp.area >= min_area and has_min_width(pp, min_width)",
+     T + "test_不得出現未臨路街廓[L形]"),
+    ("道路不最後推導（沿用配置前算好的道路，碎片憑空消失）", SRC / "generate.py",
+     "    used = unary_union([g for _u, g in assigned] + buildable + list(gb.parts))\n"
+     "    non_block = _polygonal(site_geom.difference(used))",
+     "    non_block = road_pre",
+     T + "test_綠帶切離的零星地塊不得整組淘汰"),
+    ("綠帶切離的零星塊改成一律淘汰（善化案 24 組全滅）", SRC / "generate.py",
+     "        big = [p for p in minor if p.area > min_area]",
+     "        big = list(minor)",
+     T + "test_綠帶切離的零星地塊不得整組淘汰"),
+    ("街廓統計改用可建築街廓（藏起被編為公設的那幾塊）", SRC / "generate.py",
+     "    grid_areas = sorted(round(b.area, 1) for b in kept)",
+     "    grid_areas = sorted(round(b.area, 1) for b in buildable)",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[方整]"),
+    ("道路率超出區間時不說明原因", SRC / "generate.py",
+     "    if not (lo <= road_ratio <= hi):\n        params[\"道路率超出合理區間\"] = (",
+     "    if False:\n        params[\"道路率超出合理區間\"] = (",
+     T + "test_街廓與道路率落在區間_否則params須說明原因"),
+    ("公設目標不扣代用地比例（多吃 5% 可建築土地）", SRC / "generate.py",
+     "    inrange_ratio = max(0.0, P.public_target_ratio(target_zone) - substitute_land_ratio)",
+     "    inrange_ratio = P.public_target_ratio(target_zone)",
+     T + "test_公設比例不得低於範圍內目標亦不得大幅超額"),
+    ("三十六點目標不扣已有的隔離綠帶（公園被重複要求）", SRC / "generate.py",
+     "    park_need = max(0.0, need_parkgreen - gb.area_m2)",
+     "    park_need = need_parkgreen",
+     T + "test_公園綠地達三十六點目標且不得大幅超額"),
+
+    # ── 掃描維度、可追溯性、明確未做的事
+    ("初版的切分方向維度復活", SRC / "generate.py",
+     'ROAD_FORMS: tuple[str, ...] = ("單一脊線", "環路")',
+     'ROAD_FORMS: tuple[str, ...] = ("單一脊線", "環路")\nSWEEP_AXIS_NAMES = ("長軸", "短軸", "正南北")',
+     T + "test_初版被否決的兩個掃描維度已退場"),
+    ("作業順序的依據不寫進 params", SRC / "generate.py",
+     '        "作業順序": [\n'
+     '            {"序": s.序, "項目": s.項目, "規則": s.規則, "provenance": s.provenance, "依據": s.依據}\n'
+     "            for s in rules.steps\n        ],",
+     '        "作業順序": [{"序": s.序, "項目": s.項目, "規則": s.規則,\n'
+     '                      "provenance": s.provenance, "依據": ""} for s in rules.steps],',
+     T + "test_七步作業順序的依據在params可追溯"),
+    ("作業順序排錯不硬錯", SRC / "siting.py",
+     "    if [s.序 for s in steps] != sorted(s.序 for s in steps):",
+     "    if False:",
+     T + "test_作業順序排錯必須硬錯"),
+    ("配置參數缺 provenance 不硬錯", SRC / "siting.py",
+     "        prov[key] = _require_provenance(q, key, \"配置參數\")",
+     "        prov[key] = str(q.get(f'{key}_provenance', ''))",
+     T + "test_配置參數缺provenance必須硬錯"),
+    ("出入口位置檔位允許端點 0 與 1", SRC / "siting.py",
+     "    if not entries or any(not (0.0 < t < 1.0) for t in entries):",
+     "    if False:",
+     T + "test_出入口位置檔位落在開區間外必須硬錯"),
+    ("道路層級缺一層不硬錯", SRC / "siting.py",
+     "    missing = [t for t in TIER_ORDER if t not in tiers]",
+     "    missing = []",
+     T + "test_道路層級缺一層必須硬錯"),
+    ("人行步道未模擬不明講", SRC / "generate.py",
+     '            "★ 本版**未模擬人行步道**：三十七點（主要道路人行步道 ≥1.5 m）因此無量值，"',
+     '            "人行步道：略。"',
+     T + "test_人行步道未模擬必須明講"),
+    ("既有街道端頭未作硬約束不明講", SRC / "generate.py",
+     '            f"判讀取得 {len(reading.street_ends)} 個既有街道端頭，"\n'
+     '            "本版**未**以其為路網硬約束（二十七點道路系統串聯既有社區 → ticket 07）"',
+     '            "既有街道端頭：略。"',
+     T + "test_既有街道端頭未作為硬約束必須明講"),
+    ("誤引非都市總編§26 的二條聯外道路要求", SRC / "generate.py",
+     '            "列待人工確認。本規範不要求二條獨立聯外道路（那是非都市總編§26，不可互引）。"',
+     '            "列待人工確認。並應設置二條獨立聯外道路。"',
+     T + "test_袋狀端點迴車空間列人工確認且不得誤引非都市條文"),
+    ("淘汰統計把首見參數串進 key（統計碎成一堆 1）", SRC / "generate.py",
+     '            _bump(rejections, "配置與先前候選完全相同（參數不同但幾何一致）")',
+     '            _bump(rejections, f"配置與 {seen_layout[sig]} 完全相同")',
+     T + "test_重複參數組合的淘汰訊息必須是固定字串"),
+
+]
+
+# ★★ 以下機制**無法以測試釘住**，逐條記錄理由。留一個恆綠的 case 在上面，
+#    會讓人以為有防線——那和恆真斷言是同一件事（04b 已立此先例）。
+#
+# | 機制 | 為什麼釘不住 |
+# |---|---|
+# | `sorted_parts_list` 的排序 | GEOS 對**同一份輸入**的零件順序在同一個 build 上是固定的，所以「不排序」與「排序」在本機的兩次執行都給同一個答案。它防的是 GEOS／shapely 換版之後順序改變，那是跨版本的縱深防禦，單機測不出來。 |
+# | `_BISECT_ROUNDS` 固定迭代次數 | 同上：提前跳出在同一台機器上仍然確定。它防的是不同 libm 的浮點路徑差異。 |
+# | `rank_blocks` 的四捨五入 tiebreak | 同上：同一份輸入的浮點結果固定，翻不出順序差異。 |
+# | `net.parts > 1` 與 `net.primary_parts > 1` 兩道 return | **剪枝步驟（`_prune_disconnected`）之後這兩個條件已不可達**——它們是 backstop。量測本身有測試守著（`test_主要道路自身不連續會被回報`、`test_軸線路網的連通性以零件數判定`，突變皆轉紅）。 |
+# | 出入口**淘汰檢查**那一行的探針 | 直接取交集在該處是**高估**（幻影），高估不會觸發淘汰，因此觀察不到差異。交付值那一行有測試釘住（本表 case「交付的出入口接觸長度直接取交集」）。 |
+# | 交付前的 `_polygonal(g)` | `cut_piece` 已先正規化成純面幾何，這一道是縱深防禦，現行路徑上取不到 1-D 殘渣。 |
+# | 取塊剩餘零件回收進 `available` | 面積閉合由「道路最後推導」保證（該機制有 case 守著），不回收只是品質損失（那些碎塊少了成為公設或住宅區的機會），量不到。 |
+
+
+
+def main(argv: list[str]) -> int:
+    want = {int(a) for a in argv if a.isdigit()}
+    bad: list[str] = []
+    ran = 0
+    for i, (name, path, old, new, test) in enumerate(CASES, 1):
+        if want and i not in want:
+            continue
+        ran += 1
+        original = io.open(path, encoding="utf-8", newline="").read()
+        if original.count(old) != 1:
+            print(f"[SKIP ] {i:>2}. {name}：定位字串命中 {original.count(old)} 次（需更新此 case）")
+            bad.append(f"{name}（SKIP）")
+            continue
+        io.open(path, "w", encoding="utf-8", newline="").write(
+                original.replace(old, new, 1)
+            )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-X", "utf8", "-m", "pytest", test,
+                 "-p", "no:warnings", "-q", "--no-header", "-x"],
+                cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=900,
+            )
+            red = r.returncode != 0
+            print(f"[{'RED  ' if red else 'GREEN'}] {i:>2}. {name}")
+            if not red:
+                bad.append(f"{i}. {name}")
+        finally:
+            io.open(path, "w", encoding="utf-8", newline="").write(original)
+
+    print()
+    print(f"本次跑 {ran} 個突變點（全表 {len(CASES)} 個）。")
+    if bad:
+        print("★ 下列突變**沒有被抓到**——對應的測試守不到它宣稱要守的東西：")
+        for n in bad:
+            print("   -", n)
+        return 1
+    print("★ 全部突變都被抓到。")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

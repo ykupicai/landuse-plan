@@ -620,9 +620,9 @@ def build_greenbelt(
             ray = LineString(
                 [(s.x, s.y), (s.x + math.cos(r) * w * 2.0, s.y + math.sin(r) * w * 2.0)]
             )
-            if gb_union.is_empty:
-                uncovered += 1
-                continue
+            # ★ 空綠帶不另走一條分支：`clip_line_component` 對空幾何本來就回 None，
+            #   讓「未被覆蓋」只有**一個**計數點。分兩條路徑計數的話，把其中一條改壞
+            #   （不計數）在另一條的測資上量不到——那正是本票反轉測試第二輪抓到的。
             seg = clip_line_component(ray, gb_union, s)
             if seg is None or seg.length < 1e-6:
                 uncovered += 1
@@ -1325,6 +1325,11 @@ def _build_one(
         road_final = non_block.difference(unary_union(frag_parts)) if frag_parts else non_block
     if road_final.is_empty:
         return "收尾後道路用地為空"
+    # 交付值以**最終道路**重量一次：淘汰檢查必須在收尾前做（用 `net.road`），
+    # 但 params 要描述的是交付出去的那個配置。兩者都走探針，理由同上。
+    entrance_final = float(
+        getattr(access.line.intersection(road_probe(road_final)), "length", 0.0)
+    )
 
     # ── 組裝 parcels
     parcels: list[Parcel] = []
@@ -1374,7 +1379,7 @@ def _build_one(
         "出入口_座標": [round(entry.x, 2), round(entry.y, 2)],
         "出入口_方位": access.compass,
         "出入口_內向方位角_度": round(inward, 2),
-        "出入口_接觸臨路段長度_m": round(entrance_len, 1),
+        "出入口_接觸臨路段長度_m": round(entrance_final, 1),
         "出入口_該處劃設路寬_m": access.road_width_m,
         "出入口_依據": access.basis,
         "出入口_為宣告假設": access.assumed,
@@ -1444,6 +1449,9 @@ def _build_one(
         "街廓數": len(kept),
         "街廓目標面積_m2": block_area,
         # 路網切出來的街廓（含後來編為公園／滯洪者）——票的 0.5~1.5 公頃門檻對這個
+        # 總面積一併回報：平均 x 塊數 必須等於它。三者不自洽就代表平均或區間
+        # 算的是另一個集合（例如只算可建築街廓，把被編為公設的那幾塊藏起來）。
+        "街廓總面積_m2": round(sum(grid_areas), 1),
         "街廓平均面積_m2": round(sum(grid_areas) / len(grid_areas), 1),
         "街廓平均面積_ha": round(sum(grid_areas) / len(grid_areas) / 10000.0, 3),
         "街廓面積區間_m2": [grid_areas[0], grid_areas[-1]],

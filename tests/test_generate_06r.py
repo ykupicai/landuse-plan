@@ -36,7 +36,8 @@ from shapely.affinity import rotate
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import linemerge, unary_union
 
-from landuse_plan.generate import (
+from landuse_plan.generate import (  # noqa: F401
+    _polygonal,
     MIN_ENTRANCE_M,
     MIN_FRONTAGE_M,
     PARK_POSITIONS,
@@ -177,11 +178,82 @@ def _reading_for(
     )
 
 
+def _frontage_between(site_geom, kind: str, zone: str, compass: str,
+                      p0: tuple[float, float], p1: tuple[float, float],
+                      *, road_width=None) -> Frontage:
+    """以兩個**已知座標**界定一段介面（沿環由 p0 到 p1），同樣以弦線組成。
+
+    正規化區間對不規則基地不好指定；這個版本讓測資可以精確指到某一條邊。
+    """
+    ring = site_geom.exterior
+    s0, s1 = ring.project(Point(p0)) / ring.length, ring.project(Point(p1)) / ring.length
+    return _chord_frontage(site_geom, kind, zone, compass, s0, s1, road_width=road_width)
+
+
 def ctx_for(site: Site, **kw) -> Context:
     return Context(plan_area="測試都市計畫", reading=_reading_for(site, **kw))
 
 
 GEN_PARAMS = {"substitute_land_ratio": 0.05}
+
+# 農業介面佔周長約 62%（比照善化案的 63.2%）。★ 此時**隔離綠帶單獨就吃掉大部分
+# 三十六點的量**，鄰里公園的目標會落到最小量體門檻上——那是善化案的真實結構，
+# 也是「公園綠地不是要另外擠出來的公設」這個判斷的來源。
+LARGE_AG = dict(
+    access=(0.90, 0.97), agriculture=(0.10, 0.72), community=(0.75, 0.88),
+    access_compass="北", ag_compass="南", comm_compass="東",
+)
+
+
+def l_shaped_site() -> Site:
+    """L 形基地：主軸的射程遠小於可配置範圍沿主軸方向的跨距。
+
+    方整基地上「分支佈滿全域」與「分支只佈在主軸射程內」給同一個答案，
+    因此方整測資**無法**為其中一種背書（初版第 6 條反轉測試的教訓）。
+    """
+    x0, y0 = ORIGIN
+    g = Polygon([
+        (x0, y0), (x0 + 300, y0), (x0 + 300, y0 + 140),
+        (x0 + 150, y0 + 140), (x0 + 150, y0 + 300), (x0, y0 + 300),
+    ])
+    return Site(geom=g, area_m2=g.area, source="L 形基地")
+
+
+def pinched_site() -> Site:
+    """腰部 19 公尺、末端有一塊 190 ㎡ 小地的基地。
+
+    農業介面只沿**腰部**兩側，兩條 10 公尺綠帶因此把 19 公尺的腰完全覆蓋，
+    末端那塊 190 ㎡（< 最小街廓面積 200 ㎡）被切離——**那不是基地被切斷，
+    是綠帶的幾何產物**。用來釘住「零星塊不得整組淘汰」這條護欄。
+    """
+    x0, y0 = ORIGIN
+    g = Polygon([
+        (x0, y0), (x0 + 280, y0), (x0 + 280, y0 + 140), (x0 + 315, y0 + 140),
+        (x0 + 315, y0 + 159), (x0 + 280, y0 + 159), (x0 + 280, y0 + 280), (x0, y0 + 280),
+    ])
+    return Site(geom=g, area_m2=g.area, source="腰部受綠帶覆蓋的基地")
+
+
+def pinched_reading(site: Site) -> SiteReading:
+    x0, y0 = ORIGIN
+    g = site.geom
+    acc = _frontage_between(g, "計畫道路", "計畫道路用地", "西",
+                            (x0, y0 + 280), (x0, y0), road_width=40.0)
+    ag_lo = _frontage_between(g, "農業區", "農業區", "南",
+                              (x0 + 280, y0 + 140), (x0 + 305, y0 + 140))
+    ag_hi = _frontage_between(g, "農業區", "農業區", "北",
+                              (x0 + 305, y0 + 159), (x0 + 280, y0 + 159))
+    comm = _frontage_between(g, "既有社區", "住宅區", "北",
+                             (x0 + 280, y0 + 280), (x0, y0 + 280))
+    return SiteReading(
+        site_area_m2=site.area_m2, boundary_length_m=g.exterior.length,
+        frontages=(acc, ag_lo, ag_hi, comm), access_frontages=(acc,),
+        primary_access=acc, access_road_width_m=40.0, connection_width_m=200.0,
+        greenbelt_frontages=(ag_lo, ag_hi),
+        greenbelt_length_m=ag_lo.length_m + ag_hi.length_m,
+        greenbelt_area_m2=(ag_lo.length_m + ag_hi.length_m) * 10.0,
+        drainage_outlet_compass="西", drainage_outlet_basis="測資",
+    )
 
 
 @lru_cache(maxsize=None)
@@ -191,6 +263,32 @@ def swept(w: float = 290.0, h: float = 290.0, rotate_deg: float = 0.0):
     ctx = ctx_for(site)
     layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
     return site, ctx, tuple(layouts), rep
+
+
+@lru_cache(maxsize=None)
+def swept_large_ag():
+    site = mk_site()
+    ctx = Context(reading=_reading_for(site, **LARGE_AG))
+    layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    return site, ctx, tuple(layouts), rep
+
+
+@lru_cache(maxsize=None)
+def swept_L():
+    site = l_shaped_site()
+    ctx = ctx_for(site)
+    layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    return site, ctx, tuple(layouts), rep
+
+
+# 供「跨多種基地形狀」的參數化測試用。★ 方整基地上很多失效型態根本不出現，
+# 只餵方整測資等於沒有測到（初版 106 個判準測試全餵字面量的同型問題）。
+ALL_SWEEPS = {
+    "方整": swept,
+    "內凹缺口": None,   # 於下方定義後補上
+    "L形": swept_L,
+    "大農業介面": swept_large_ag,
+}
 
 
 def _uses(layout, use):
@@ -341,6 +439,151 @@ def test_隔離綠帶寬度低於法定下限必須硬錯(tmp_path):
     assert LEGAL_GREENBELT_MIN_WIDTH_M == 10.0
 
 
+def test_隔離綠帶沿弧線劃設_用弦線會少算法定面積():
+    """★ 判讀以**弦長**計介面長度，弦在內凹處落在基地外。拿弦去 buffer 劃帶，
+    帶會退進基地、面積系統性偏小——**少算的是法定義務的量**
+    （善化案實測 8,841 ㎡ vs 904.8 m × 10 m ＝ 9,048 ㎡，少 2.3%）。
+
+    本測資把內凹缺口放在農業介面側，弦 452.2 m vs 弧 488.0 m（差 7.9%）。
+    """
+    site, ctx, layouts, _rep = swept_notched_ag()
+    rules = load_placement_rules()
+    w = rules.params.隔離綠帶寬度_m
+    chord = ctx.reading.greenbelt_frontages[0].boundary
+    arc = ring_arc_of(site.geom, chord)
+    assert arc.length > chord.length + 10.0, (
+        "測資前提：義務側的弧必須明顯長於弦，否則本條測不到弦→弧"
+    )
+
+    def 帶面積(ln):
+        g = _polygonal(ln.buffer(w, cap_style=2, join_style=1).intersection(site.geom))
+        return sum(x.area for x in parts_of(g)
+                   if x.area >= rules.params.隔離綠帶最小可編定面積_m2)
+
+    弧帶, 弦帶 = 帶面積(arc), 帶面積(chord)
+    # ★ 差分斷言：只設一個「不得低於 X」的下界，門檻很容易剛好放過弦線版
+    #   （實測弧帶 4,605.6 ㎡、弦帶 4,404.2 ㎡，只差 4.4%——ticket 04b 第 3 條
+    #   反轉測試的教訓：容差設寬一點就把要守的訊號吞掉了）。
+    #   改成直接比對兩種畫法算出來的數。
+    assert 弧帶 > 弦帶 + 100.0, "測資前提：兩種畫法必須差得出來，否則本條無鑑別力"
+    for lay in layouts:
+        assert lay.params["隔離綠帶_面積_m2"] == pytest.approx(弧帶, rel=0.02), (
+            f"綠帶面積 {lay.params['隔離綠帶_面積_m2']:,.1f} ㎡ 不是沿**弧線**劃出來的"
+            f"（弧帶 {弧帶:,.1f} ㎡／弦帶 {弦帶:,.1f} ㎡）——法定義務的量被少算"
+        )
+
+
+def test_綠帶未覆蓋的義務側段落必須計數並留痕(tmp_path):
+    """★ 綠帶零件小於可編定門檻時會被剔除，那一段的二十六點義務就沒有被滿足。
+
+    這件事**必須數得出來**——靜默剔除等於把「該處還要退縮建築」這個結論吞掉。
+    把可編定門檻調到極大即可讓每一個零件都被剔除，計數應等於抽樣總數。
+    """
+    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    bad = src.replace("  隔離綠帶最小可編定面積_m2: 100.0", "  隔離綠帶最小可編定面積_m2: 900000.0")
+    assert bad != src
+    f = tmp_path / "門檻極大.yaml"
+    f.write_text(bad, encoding="utf-8")
+    site = mk_site()
+    gb = build_greenbelt(site.geom, _reading_for(site), load_placement_rules(f))
+    assert gb.parts == () and gb.area_m2 == 0.0
+    assert gb.total_samples > 0
+    assert gb.uncovered_samples == gb.total_samples, (
+        f"每一個抽樣點都沒有被綠帶覆蓋，卻只數到 {gb.uncovered_samples}/{gb.total_samples}"
+    )
+    assert any("未被綠帶覆蓋" in n for n in gb.notes), "未覆蓋必須留痕，不得靜默"
+
+
+def test_綠帶切離的零星地塊不得整組淘汰():
+    """★ 實測踩過：善化案的綠帶在介面轉角掐出一塊 **2 ㎡** 的角落，
+    初版把「可配置範圍被切成 >1 塊」一律判為「基地被切斷」，於是 **24 組候選全滅**，
+    訊息還說「基地在該處寬度不足 2×10 m」——而真正的情形是一塊 2 ㎡ 的數值產物。
+
+    這正是衍古〈幾何差集的隱形產物會翻轉法律判定〉第二則通則：
+    **檢核條件否決全部候選時，先懷疑檢核本身。**
+
+    分界：小於最小街廓面積者不視為切斷（收尾落進道路用地，面積閉合恆成立）；
+    有任何一塊大於該門檻才是真的被切斷，那要人來判斷。
+    """
+    site = pinched_site()
+    ctx = Context(reading=pinched_reading(site))
+    rules = load_placement_rules()
+    gb = build_greenbelt(site.geom, ctx.reading, rules)
+    core_parts = parts_of(site.geom.difference(unary_union(list(gb.parts))))
+    assert len(core_parts) > 1, "測資前提：綠帶必須真的把可配置範圍切開"
+    小 = [g for g in core_parts if g.area < rules.hygiene.最小街廓面積_m2]
+    assert 小, "測資前提：被切離的那一塊必須小於最小街廓面積"
+    layouts = generate(site, ctx, dict(GEN_PARAMS))
+    assert layouts, "零星地塊不得讓整組候選全滅"
+    for lay in layouts:
+        assert abs(sum(x.area_m2 for x in lay.parcels) - site.area_m2) / site.area_m2 < 1e-9, (
+            "被切離的零星地塊必須落進道路用地，面積不得憑空消失"
+        )
+
+
+def test_真的被切斷時必須淘汰而非默默取最大塊():
+    """對稱的另一半：切離的那一塊**大於**最小街廓面積時，那是實質的切斷。
+    取最大塊會靜靜丟掉其餘部分的面積——那是無聲錯誤。"""
+    x0, y0 = ORIGIN
+    g = Polygon([
+        (x0, y0), (x0 + 280, y0), (x0 + 280, y0 + 140), (x0 + 420, y0 + 140),
+        (x0 + 420, y0 + 159), (x0 + 280, y0 + 159), (x0 + 280, y0 + 280), (x0, y0 + 280),
+    ])
+    site = Site(geom=g, area_m2=g.area, source="末端大塊")
+    acc = _frontage_between(g, "計畫道路", "計畫道路用地", "西", (x0, y0 + 280), (x0, y0),
+                            road_width=40.0)
+    ag_lo = _frontage_between(g, "農業區", "農業區", "南",
+                              (x0 + 280, y0 + 140), (x0 + 305, y0 + 140))
+    ag_hi = _frontage_between(g, "農業區", "農業區", "北",
+                              (x0 + 305, y0 + 159), (x0 + 280, y0 + 159))
+    reading = SiteReading(
+        site_area_m2=site.area_m2, boundary_length_m=g.exterior.length,
+        frontages=(acc, ag_lo, ag_hi), access_frontages=(acc,), primary_access=acc,
+        greenbelt_frontages=(ag_lo, ag_hi), drainage_outlet_compass="西",
+    )
+    with pytest.raises(GenerationError) as e:
+        generate(site, Context(reading=reading), dict(GEN_PARAMS))
+    assert "切成" in str(e.value) and "互不相連" in str(e.value)
+
+
+def test_公園實得面積不足時滯洪殘額必須據實重算():
+    """★ 鄰里公園是**單塊**約束，實得面積不一定等於目標。滯洪的殘額若拿公園的
+    **目標**面積去算，公設就會短少（三十四點不通過），而三個比例照樣印得出來。
+
+    測資：把街廓目標面積壓到 2,500 ㎡，使所有街廓都小於公園目標，
+    公園只能整塊指派，實得必然小於目標。
+    """
+    site = mk_site()
+    ctx = ctx_for(site)
+    layouts = generate(site, ctx, dict(GEN_PARAMS, block_areas_m2=[2500.0],
+                                       road_forms=["單一脊線"]))
+    assert layouts
+    不足 = [l for l in layouts
+            if l.params["鄰里公園_面積_m2"] < l.params["鄰里公園_目標面積_m2"] - 1.0]
+    assert 不足, "測資前提：至少一個候選的公園實得面積小於目標，否則本條無鑑別力"
+    for lay in 不足:
+        assert lay.params["公設實際比例_範圍內"] >= lay.params["公設目標比例_範圍內"] - 1e-6, (
+            "公設短少——滯洪殘額用的是公園的目標面積而不是實得面積"
+        )
+    assert layouts[0].params["面積結算順序"], "順序差異必須寫進 params，不能只有實作知道"
+
+
+def test_重複參數組合的淘汰訊息必須是固定字串():
+    """★ 訊息若把「首見於哪組參數」串進去，每次淘汰各自成為一個 key，
+    統計會碎成一堆 1——反而看不出「這個條件擋掉了幾組」。"""
+    site = mk_site()
+    _layouts, rep = generate_with_report(
+        site, ctx_for(site),
+        dict(GEN_PARAMS, park_positions=["中央", "中央"], road_forms=["單一脊線"]),
+    )
+    dup = [k for k in rep.rejections if "完全相同" in k]
+    assert dup, "測資前提：重複的檔位必須產生「完全相同」的淘汰，否則本條無鑑別力"
+    assert dup == ["配置與先前候選完全相同（參數不同但幾何一致）"], (
+        f"淘汰訊息不是固定字串：{dup}"
+    )
+    assert rep.rejections[dup[0]] >= 3, "重複的那一半檔位都要記在同一個 key 底下"
+
+
 def test_無農業區介面時綠帶為零且明講():
     site = mk_site()
     reading = _reading_for(site)
@@ -380,12 +623,16 @@ def test_判讀的弦線必須換成基地邊界的真實弧線():
     實測後果：`道路面 ∩ 弦線` 在弦落於基地外的那一段回 **0.0 公尺**，
     「出入口與主要道路連通」因此被判成未達成——而路網其實好端端接在邊界上。
     """
-    site = mk_site(290, 290, rotate_deg=17.0)  # 旋轉使弦與軸不對齊
+    site = notched_site()  # ★ 方整基地上弦＝弧，對本條完全沒有鑑別力
     f = _reading_for(site).primary_access
     ring = site.geom.exterior
     arc = ring_arc_of(site.geom, f.boundary)
     assert arc is not None
-    assert arc.length >= f.boundary.length - 1e-6, "弧長不得短於弦長"
+    assert arc.length > f.boundary.length + 1.0, (
+        f"弧長 {arc.length:.1f} 必須明顯長於弦長 {f.boundary.length:.1f}；"
+        "兩者相等代表測資是直線邊界，本條沒有測到弦→弧"
+    )
+    assert f.boundary.difference(site.geom).length > 1.0, "弦必須有一段落在基地外"
     for t in (0.0, 0.25, 0.5, 0.75, 1.0):
         assert ring.distance(arc.interpolate(t, normalized=True)) < 1e-6, (
             "弧線每一點都必須落在基地外環上"
@@ -403,10 +650,19 @@ def test_出入口點必須落在基地外環上():
 # ══════════════════════════════════════════════════ ②③ 出入口與路網
 
 
-def test_出入口與主要道路連通至臨路段():
-    _site, _ctx, layouts, _rep = swept()
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_出入口與主要道路連通至臨路段(名稱):
+    site, ctx, layouts, _rep = ALL_SWEEPS[名稱]()
+    line = resolve_access(site, ctx, {}).line  # 與生成器用的是同一條線
     for lay in layouts:
-        assert lay.params["出入口_接觸臨路段長度_m"] >= MIN_ENTRANCE_M
+        報告值 = lay.params["出入口_接觸臨路段長度_m"]
+        assert 報告值 >= MIN_ENTRANCE_M
+        # ★ 報告值必須**就是探針量出來的那個數**。只斷言「≥8」的話，改回直接取
+        #   交集（會把公分級細絲算成接觸，實測某候選量出 158 公尺）照樣 ≥8 而過關。
+        探針值 = line.intersection(road_probe(_geom_of(lay, "道路用地"))).length
+        assert 報告值 == pytest.approx(探針值, abs=0.2), (
+            f"{名稱}/{lay.layout_id}：報告 {報告值:.2f} m，探針量得 {探針值:.2f} m"
+        )
 
 
 def notched_site(depth: float = 5.0, tall: float = 8.0, step: float = 40.0,
@@ -437,6 +693,21 @@ def swept_notched():
     ctx = Context(reading=_reading_for(site))
     layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
     return site, ctx, tuple(layouts), rep
+
+
+@lru_cache(maxsize=None)
+def swept_notched_ag():
+    """內凹缺口在**農業介面**側：綠帶必須沿弧線劃，用弦線會少算法定面積。"""
+    site = notched_site()
+    ctx = Context(reading=_reading_for(
+        site, access=(0.05, 0.20), agriculture=(0.55, 0.95), community=(0.25, 0.45),
+        access_compass="東", ag_compass="西", comm_compass="北",
+    ))
+    layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    return site, ctx, tuple(layouts), rep
+
+
+ALL_SWEEPS["內凹缺口"] = swept_notched
 
 
 def test_以弦線量出入口會低估至法定下限以下():
@@ -523,8 +794,15 @@ def test_道路層級真的形成且寬度分布可驗證():
             f"主要道路只佔道路面積 {share['主要道路']:.1%}——層級沒有形成（初版是 0.1%）"
         )
         assert share["次要道路"] > 0.0, "必須有次要分支，否則路網沒有交叉"
-        角色 = [a["角色"] for a in lay.params["道路軸線"]]
-        assert any("主軸" in r or "環路" in r for r in 角色)
+        軸線 = lay.params["道路軸線"]
+        主 = [a for a in 軸線 if a["層級"] == "主要道路"]
+        assert 主, "必須有主要道路軸線"
+        for a in 主:
+            assert a["寬度_m"] == tiers["主要道路"], (
+                f"主要道路的實際寬度是 {a['寬度_m']} m，不是層級表的 "
+                f"{tiers['主要道路']} m——層級只是標籤，沒有落實到幾何"
+            )
+        assert any("主軸" in a["角色"] or "環路" in a["角色"] for a in 主)
 
 
 def test_層級面積逐層扣除_三層之和等於道路面積():
@@ -679,9 +957,16 @@ def test_鄰里公園為一塊集中而非散開():
 
 
 def test_鄰里公園達最小可用量體():
+    """★ 用**大農業介面**測資：隔離綠帶單獨就滿足了大半的三十六點量體，
+    公園的「缺口」因此小於最小可用量體——那正是最小量體門檻唯一會生效的情形。
+    方整測資（綠帶只佔 5%）缺口遠大於門檻，`max()` 完全不作用，無鑑別力。
+    """
     rules = load_placement_rules()
     lo = rules.params.鄰里公園最小面積_m2
-    _site, _ctx, layouts, _rep = swept()
+    _site, _ctx, layouts, _rep = swept_large_ag()
+    assert all(l.params["鄰里公園_目標面積_m2"] == pytest.approx(lo) for l in layouts), (
+        "測資前提：公園目標必須落在最小量體門檻上，否則本條測不到那個門檻"
+    )
     for lay in layouts:
         assert lay.params["鄰里公園_面積_m2"] >= lo - 1.0, (
             f"小於 {lo:g} ㎡ 者實務上是街角綠地而非鄰里公園，服務圈效益無法主張"
@@ -773,40 +1058,62 @@ def test_街廓平均面積遠離初版的零點二一公頃():
         assert lay.params["街廓數"] < 25, "街廓數回到初版的 30 個量級"
 
 
-def test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊():
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊(名稱):
     """★ 實測踩過：分支只佈在主軸射程內，射程外那一大片完全沒被切分，
     交付的「街廓」最大達 51,243 ㎡（5.1 公頃），而**平均值 1.36 公頃看起來還在
-    合理區間裡**。平均數會把它藏起來。
+    合理區間裡**。平均數會把它藏起來，所以區間必須一併回報。
+
+    ★ 用 L 形基地才測得到「分支只佈在主軸射程內」——方整基地上主軸射程等於
+      可配置範圍的跨距，兩種佈法給同一個答案（初版第 6 條反轉測試的教訓：
+      真實案例上兩種量法給同一個答案時，那個案例無法為其中一種背書）。
     """
-    _site, _ctx, layouts, _rep = swept()
+    _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
     for lay in layouts:
         rng = lay.params["街廓面積區間_m2"]
         assert len(rng) == 2 and rng[0] <= rng[1]
         assert rng[1] < 30_000.0, (
-            f"最大街廓 {rng[1] / 10000:.2f} 公頃——有一片未被切分（平均數看不出來）"
+            f"{名稱}/{lay.layout_id} 最大街廓 {rng[1] / 10000:.2f} 公頃"
+            "——有一片未被切分（平均數看不出來）"
         )
+        # 三個數字必須自洽：平均 × 塊數 ＝ 總面積。不自洽代表平均或區間算的是
+        # 另一個集合（例如只算可建築街廓，把被編為公設的那幾塊藏起來）。
+        assert lay.params["街廓平均面積_m2"] * lay.params["街廓數"] == pytest.approx(
+            lay.params["街廓總面積_m2"], rel=1e-3
+        )
+        assert lay.params["街廓數"] >= lay.params["可建築街廓數"]
+        assert rng[1] >= lay.params["可建築街廓面積區間_m2"][1] - 1e-6
 
 
-def test_不得出現未臨路街廓():
-    _site, _ctx, layouts, _rep = swept()
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_不得出現未臨路街廓(名稱):
+    _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
     for lay in layouts:
         road = _geom_of(lay, "道路用地")
         probe = road_probe(road)
         for p in lay.parcels:
             if p.use == "道路用地":
                 continue
+            if p.use == "綠地":
+                # ★ 法定隔離綠帶**不適用**「街廓須臨路 8 公尺」——那是可建築街廓的
+                #   工程門檻。二十六點要的是沿毗鄰邊界的 10 公尺帶，它本來就可能
+                #   只鄰接基地邊界與相鄰用地（L 形基地實測有一段只臨路 7.2 公尺）。
+                #   拿可建築街廓的門檻去要求它，就是〈法定門檻要照條文的判定對象算〉
+                #   的同型錯誤：**算對象算錯了**。綠帶的寬度另由下方逐零件檢查守。
+                continue
             for part in parts_of(p.geom):
                 assert frontage_length(part, probe=probe) >= MIN_FRONTAGE_M - 1e-6, (
-                    f"{lay.layout_id} 的 {p.use} 有零件未臨路（逐零件判定）"
+                    f"{名稱}/{lay.layout_id} 的 {p.use} 有零件未臨路（逐零件判定）"
                 )
 
 
-def test_逐零件判定_交付宗地不含一維幾何與次門檻碎塊():
+@pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
+def test_逐零件判定_交付宗地不含一維幾何與次門檻碎塊(名稱):
     """★ 初版的阻擋級缺陷：對整個多零件幾何呼叫 `has_min_width`（只要一個零件夠寬
     就過）、臨路**跨零件加總**（5.84 m 碎塊被 21.95 m 主體蓋掉），
     於是一塊 93 ㎡／寬度不足的獨立碎塊 100% 計入三十六點分子。
     """
-    _site, _ctx, layouts, _rep = swept()
+    _site, _ctx, layouts, _rep = ALL_SWEEPS[名稱]()
     rules = load_placement_rules()
     min_w = rules.hygiene.最小街廓寬度_m
     min_a = rules.hygiene.最小街廓面積_m2
@@ -845,47 +1152,63 @@ def test_每個方案都有可建築用地():
 def test_面積閉合維持且不動用容差():
     """★ 道路＝基地 − 全部已定用地，閉合恆成立。誤差接近容差代表有重疊或空隙，
     那**不是**放寬 `AREA_CLOSURE_TOLERANCE` 的理由。"""
-    site, ctx, layouts, _rep = swept()
-    for lay in layouts:
-        metrics_from_layout(lay, site.area_m2, ctx)  # 有問題會 raise
-        total = sum(p.area_m2 for p in lay.parcels)
-        assert abs(total - site.area_m2) / site.area_m2 < 1e-9
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        site, ctx, layouts, _rep = fn()
+        for lay in layouts:
+            metrics_from_layout(lay, site.area_m2, ctx)  # 有問題會 raise
+            total = sum(p.area_m2 for p in lay.parcels)
+            assert abs(total - site.area_m2) / site.area_m2 < 1e-9, 名稱
 
 
 def test_道路是最後推導的_碎片不得憑空消失():
     """配置階段的取塊會再生零星小塊。沿用配置前算好的道路，那些小塊既不在任何
     用地裡也不在道路裡，面積就憑空消失了。"""
-    site, _ctx, layouts, _rep = swept()
-    for lay in layouts:
-        非道路 = unary_union([p.geom for p in lay.parcels if p.use != "道路用地"])
-        road = _geom_of(lay, "道路用地")
-        assert road.intersection(非道路).area < 1e-6, "道路與其他用地不得重疊"
-        assert site.geom.difference(unary_union([road, 非道路])).area < 1e-6, (
-            "基地必須被完全覆蓋"
-        )
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        site, _ctx, layouts, _rep = fn()
+        for lay in layouts:
+            非道路 = unary_union([p.geom for p in lay.parcels if p.use != "道路用地"])
+            road = _geom_of(lay, "道路用地")
+            assert road.intersection(非道路).area < 1e-6, f"{名稱} 道路與其他用地重疊"
+            assert site.geom.difference(unary_union([road, 非道路])).area < 1e-6, (
+                f"{名稱} 基地必須被完全覆蓋"
+            )
 
 
 def test_公設比例不得低於範圍內目標亦不得大幅超額():
     """下界：低於目標是三十四點不通過。
     上界：spec「公設面積超過法定下限不加分」，超額純粹白白吃掉可建築土地，
     卻能通過每一道 Gate、進入評分——**沒有上界就沒有防線**。"""
-    _site, _ctx, layouts, _rep = swept()
-    for lay in layouts:
-        實際 = lay.params["公設實際比例_範圍內"]
-        目標 = lay.params["公設目標比例_範圍內"]
-        assert 實際 >= 目標 - 1e-6, f"公設 {實際:.4f} 低於範圍內目標 {目標:.4f}"
-        assert 實際 <= 目標 + 0.06, (
-            f"公設 {實際:.4f} 遠超目標 {目標:.4f}——滯洪殘額的計算被改壞了"
-        )
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        _site, _ctx, layouts, _rep = fn()
+        for lay in layouts:
+            實際 = lay.params["公設實際比例_範圍內"]
+            目標 = lay.params["公設目標比例_範圍內"]
+            assert 實際 >= 目標 - 1e-6, f"{名稱} 公設 {實際:.4f} 低於範圍內目標 {目標:.4f}"
+            assert 實際 <= 目標 + 0.03, (
+                f"{名稱} 公設 {實際:.4f} 遠超目標 {目標:.4f}——滯洪殘額的計算被改壞了"
+            )
+            # ★ 三十四點的代用地 5% 是 40% **之內**的強制下限：範圍內只需
+            #   (下限 − 代用地比例)。把 40% 全配在範圍內會多吃 5% 的可建築土地，
+            #   而且**目標與實際會一起被改大**，只比對兩者是抓不到的——
+            #   必須斷言三個參數彼此自洽。
+            assert 目標 == pytest.approx(
+                lay.params["公設目標比例_含代用地"] - lay.params["代用地比例_假設"], abs=1e-9
+            )
 
 
-def test_公園綠地達三十六點目標():
-    _site, _ctx, layouts, _rep = swept()
-    for lay in layouts:
-        assert (
-            lay.params["公園綠地廣場兒童遊樂場比例"]
-            >= lay.params["公園綠地目標比例"] - 1e-6
-        )
+def test_公園綠地達三十六點目標且不得大幅超額():
+    """下界：三十六點。上界：隔離綠帶已計入分子，公園只需補**缺口**；
+    不扣掉已有的綠帶就會把公園整個再劃一遍，白白吃掉可建築土地。"""
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        _site, _ctx, layouts, _rep = fn()
+        for lay in layouts:
+            實際 = lay.params["公園綠地廣場兒童遊樂場比例"]
+            目標 = lay.params["公園綠地目標比例"]
+            assert 實際 >= 目標 - 1e-6, f"{名稱} 公園綠地 {實際:.4f} 低於 {目標:.4f}"
+            assert 實際 <= 目標 + 0.03, (
+                f"{名稱} 公園綠地 {實際:.4f} 遠超目標 {目標:.4f}"
+                "——三十六點的缺口沒有扣掉已劃設的隔離綠帶"
+            )
 
 
 # ══════════════════════════════════════════════════ 掃描維度與可追溯性
@@ -910,8 +1233,15 @@ def test_初版被否決的兩個掃描維度已退場():
     這條刻意斷言**行為**（生成器不吃那兩個參數名），不是斷言字面常數不存在
     ——後者是恆真斷言（CLAUDE.md 五之一節的第一種病態）。
     """
-    import landuse_plan.generate as G
-    import landuse_plan.subdivide as S
+    import importlib
+
+    # ★ **不可**寫 `import landuse_plan.generate as G`：`landuse_plan/__init__.py`
+    #   把 `generate` **函式**再匯出，該寫法拿到的是那個函式，`hasattr` 於是永遠
+    #   回 False——本條原本就是這樣寫的，突變檢查（把 SWEEP_AXIS_NAMES 加回去）
+    #   實測 GREEN 才發現。這正是 CLAUDE.md 五之一節的第一種病態：恆真斷言。
+    G = importlib.import_module("landuse_plan.generate")
+    S = importlib.import_module("landuse_plan.subdivide")
+    assert hasattr(G, "ROAD_FORMS"), "前提：G 必須是模組物件，不是被 re-export 的函式"
 
     for name in ("SWEEP_AXIS_NAMES", "SWEEP_BLOCK_DEPTH_M", "SWEEP_ROAD_TIERS"):
         assert not hasattr(G, name), f"{name} 仍在，被否決的骨幹沒有真的退場"
