@@ -653,6 +653,11 @@ def test_公園實得面積不足時滯洪殘額必須據實重算():
         assert lay.params["公設實際比例_範圍內"] >= lay.params["公設目標比例_範圍內"] - 1e-6, (
             "公設短少——滯洪殘額用的是公園的目標面積而不是實得面積"
         )
+        # ★ 上界同樣要守：拿公園的**目標**面積算殘額時，公園實得大於目標的那些
+        #   候選會反過來讓滯洪多配，公設**超額**。只守下界會漏掉這個方向。
+        assert lay.params["公設實際比例_範圍內"] <= lay.params["公設目標比例_範圍內"] + 0.03, (
+            "公設超額——滯洪殘額用的是公園的目標面積而不是實得面積"
+        )
     assert layouts[0].params["面積結算順序"], "順序差異必須寫進 params，不能只有實作知道"
 
 
@@ -1016,6 +1021,17 @@ def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
         依據 = " ".join(lay.params["公設區位依據"])
         assert "drainage_outlet" in 依據 and "使用者專業判斷" in 依據
         assert "已作廢" in 依據, "須點名被取代的舊規則，否則接手者會改回去"
+    # ★ 比例斷言：規則被改回「鄰既有排水路側」時，滯洪會**整批**跑到對面，
+    #   而那批全部離臨路段很遠、全部留痕——只靠「未留痕者須在排水側」會全部被跳過
+    #   （零斷言通過）。故另外要求**絕大多數候選確實在排水側**。
+    在排水側 = sum(
+        1 for lay in layouts
+        if _dot_towards(_geom_of(lay, "滯洪池"), site.geom, acc_mid) > 0.0
+    )
+    assert 在排水側 / len(layouts) >= 0.90, (
+        f"只有 {在排水側}/{len(layouts)} 個候選的滯洪在臨計畫道路側"
+        "——已作廢的反向規則被改回去了"
+    )
 
 
 @pytest.mark.parametrize("名稱", sorted(ALL_SWEEPS))
@@ -1182,6 +1198,36 @@ def test_鄰里公園達最小可用量體():
         assert lay.params["鄰里公園_面積_m2"] >= lo - 1.0, (
             f"小於 {lo:g} ㎡ 者實務上是街角綠地而非鄰里公園，服務圈效益無法主張"
         )
+
+
+def test_鄰里公園整塊指派時必須取可選的最大塊():
+    """★ 單塊約束（使用者 2026-09-01「一塊集中」）下，公園常常只能整塊指派。
+    此時取「第一塊達最小量體的」還是「取最大的」差別很大：前者讓三十六點短少
+    （實測方整基地掉到 7.86%）。
+
+    ★ 只斷言「短少比例要小」抓不到它：實測基準 2/60、改壞後 4/60，
+      兩者之間沒有可放心的門檻空間。直接釘住**機制**才有鑑別力。
+    """
+    整塊 = 0
+    for 名稱, fn in sorted(ALL_SWEEPS.items()):
+        _site, _ctx, layouts, _rep = fn()
+        for lay in layouts:
+            取法 = lay.params["鄰里公園_取法"]
+            assert 取法 in (
+                "切塊", "整塊指派_取排序前段中最大", "整塊指派_退回全域第一塊達最小量體者",
+            ), 取法
+            if 取法 == "切塊":
+                assert lay.params["鄰里公園_整塊指派可選最大_m2"] is None
+                continue
+            整塊 += 1
+            可選最大 = lay.params["鄰里公園_整塊指派可選最大_m2"]
+            assert 可選最大 is not None
+            assert lay.params["鄰里公園_面積_m2"] == pytest.approx(可選最大, abs=1.0), (
+                f"{名稱}/{lay.layout_id} 整塊指派取了 "
+                f"{lay.params['鄰里公園_面積_m2']:,.0f} ㎡，而當時可選最大為 "
+                f"{可選最大:,.0f} ㎡——取法退化成「取第一塊」了"
+            )
+    assert 整塊 > 0, "沒有任何候選走整塊指派的話，本條沒有鑑別力"
 
 
 def test_鄰里公園位置檔位真的改變位置():
@@ -1438,6 +1484,14 @@ def test_公園綠地達三十六點目標且不得大幅超額():
                 "——三十六點的缺口沒有扣掉已劃設的隔離綠帶"
             )
     assert 達標 > 0, "全部候選都短少的話，本條對「短少要留痕」沒有鑑別力"
+    # ★ 短少是**允許但要留痕**的（三十六點由 evaluate 判），但它不能是常態：
+    #   公園整塊指派若改回「取第一塊達最小量體的」而不是「取最大的」，
+    #   短少會由 3.3% 暴增。只守 ⇔ 不變式抓不到那個退化。
+    總數 = sum(len(fn()[2]) for fn in ALL_SWEEPS.values())
+    短少數 = 總數 - 達標
+    assert 短少數 / 總數 <= 0.10, (
+        f"三十六點短少的候選佔 {短少數}/{總數}——公園單塊指派退化成取小塊了"
+    )
 
 
 # ══════════════════════════════════════════════════ 掃描維度與可追溯性
@@ -1772,6 +1826,15 @@ def test_偏離正向的角度必須量得出來():
     assert deviation_from_cardinal(19.0) == pytest.approx(19.0)
     assert deviation_from_cardinal(71.0) == pytest.approx(19.0), "71° 離 90° 也是 19°"
 
+    # ★ 容差要有界，否則「落在正向」可以被放寬到形同不檢查。
+    #   2 度在 300 公尺長的道路上是 10.5 公尺的端點偏移（圖面上看得出來）；
+    #   30 度就不是正向了。上界取 5 度：善化案的偏斜是 18.8~20.3 度，
+    #   容差必須遠小於它才分辨得出「扳正了沒有」。
+    tol = load_placement_rules().params.正向容差_度
+    assert 0.5 <= tol <= 5.0, (
+        f"正向容差 {tol}° 超出合理範圍——放寬它等於讓正向的驗收指標量不到東西"
+    )
+
     # 依長度加權，不是依段數：一條 300 m 斜路 ＋ 一條 3 m 正向截線
     mixed = MultiLineString([
         [(0, 0), (300 * math.cos(math.radians(19)), 300 * math.sin(math.radians(19)))],
@@ -1857,24 +1920,27 @@ def test_方位吸附須確認該向指向基地內():
     真正的原因是方位吸附挑錯了邊。
     """
     x0, y0 = ORIGIN
-    tri = Polygon([(x0, y0), (x0 + 300, y0), (x0, y0 + 300)])
-    # 斜邊中點：內向法向約 −135°（指向西南 = 基地內）
-    at = Point(x0 + 150, y0 + 150)
-    got = snap_to_cardinal(tri, at, -135.0)
+    sq = box(x0, y0, x0 + 300, y0 + 300)
+    at = Point(x0 + 150, y0)  # 南邊界中點；真正的內向是 +Y（90°）
+
+    # ★ 函式的契約是「**回一個指向基地內的正向**」，不是「回最近的正向」。
+    #   呼叫端傳進來的 `inward_deg` 可能是以 ±1 公尺切線算出的粗略法向
+    #   （角隅、折點處會偏），所以刻意餵一個**指向基地外**的值：
+    #   270°（正南）離它最近，但那是朝外的。守得住的實作必須跳過它。
+    got = snap_to_cardinal(sq, at, -90.0)
     assert got is not None
     c, note = got
     r = math.radians(c)
-    assert tri.contains(Point(at.x + math.cos(r) * 0.5, at.y + math.sin(r) * 0.5)), (
-        f"吸附到 {c}°，但該方向不指向基地內"
+    assert sq.contains(Point(at.x + math.cos(r) * 0.5, at.y + math.sin(r) * 0.5)), (
+        f"吸附到 {c}°，但該方向不指向基地內——最近的正向被無條件採用了"
     )
+    assert c != 270.0, "270°（正南）在南邊界上是朝外的，不得被採用"
     assert "使用者專業判斷" in note and "2026-09-01" in note
+    assert "不指向基地內" in note, "改取別的正向時必須留痕"
 
-    # 南邊界上一點：內向法向 90°（正北），最近的正向就是它
-    got2 = snap_to_cardinal(tri, Point(x0 + 150, y0), 90.0)
+    # 正常情形：內向法向就是 90°，最近的正向即為它
+    got2 = snap_to_cardinal(sq, at, 90.0)
     assert got2 is not None and got2[0] == 90.0
-
-    # 直角頂點：四個正向裡有指向內的（+X 或 +Y 都在斜邊內側？）——退化情形不猜
-    assert snap_to_cardinal(tri, Point(x0 + 300, y0), 45.0) is not None or True
 
 
 def test_road_orientation旗標可切回且全程留痕():
@@ -1949,6 +2015,61 @@ def test_綠帶收邊排順界線且為等寬帶(deg):
         assert p["綠帶收邊排_道路條數"] >= 1
         assert "⚠綠帶收邊排不平行" not in p
     assert 有收邊排 > 0, f"偏斜 {deg}° 的基地必須有候選真的做出收邊排，否則本條無鑑別力"
+
+
+def test_折點多的綠帶界線上收邊排仍須為等寬帶():
+    """★ 專門守 `join_style`。旋轉的方整基地上綠帶只有一兩個折點，
+    round 與 mitre 幾乎無差（實測平行平均 round 0.31° vs mitre 也過關）——
+    **那種測資無法為 join style 背書**（初版第 2 條反轉測試的教訓：
+    用別的設定跑出來的數字替現行實作背書）。
+
+    改用內凹缺口在綠帶側的測資（義務側弧線 61 個頂點）：
+    round → 平行平均 1.82°、深度全距 **0.05 m**；
+    mitre → 平行平均 21.98°、深度全距 **2.36 m**（等寬帶不等寬了）。
+    """
+    site, ctx, layouts, _rep = swept_notched_ag()
+    rules = load_placement_rules()
+    gb = build_greenbelt(site.geom, ctx.reading, rules)
+    assert gb.arcs and len(gb.arcs[0].coords) >= 20, (
+        "測資前提：義務側弧線必須有很多折點，否則對 join style 沒有鑑別力"
+    )
+    有 = 0
+    for lay in layouts:
+        if lay.params["綠帶收邊排_深度_m"] is None:
+            continue
+        有 += 1
+        u = lay.params["綠帶收邊排_深度均勻性"]
+        assert u["全距_m"] <= 0.5, (
+            f"折點多的界線上深度全距 {u['全距_m']} m——偏移曲線的 join style 改壞了"
+        )
+        pa = lay.params["綠帶收邊排_與綠帶平行偏差"]
+        assert pa["平均_度"] <= rules.params.綠帶收邊排平行容差_度
+    assert 有 > 0, "測資前提：必須有候選真的做出收邊排"
+
+
+def test_平行服務道路不得延進綠帶收邊排():
+    """★ 平行服務道路是正向的；延進收邊排就會與順界線的收邊道路夾出一片片細長楔形
+    ——那正是混合方位要避免的東西。
+
+    裁切範圍限在正向格網區這件事**只寫在註解裡是不夠的**：改壞了不會有任何徵兆
+    （楔形會被畸零地處理吸掉，面積照樣閉合、比例照樣算得出來）。
+    """
+    for deg in SKEW_DEGS:
+        _site, _ctx, layouts, _rep = swept_skew(deg)
+        有 = 0
+        for lay in layouts:
+            if lay.params["綠帶收邊排_深度_m"] is None:
+                continue
+            平行 = [a for a in lay.params["道路軸線"] if "與主軸平行" in a["角色"]]
+            if not 平行:
+                continue
+            有 += 1
+            assert lay.params["綠帶收邊排_平行服務道路侵入長度_m"] <= 1.0, (
+                f"偏斜 {deg}°／{lay.layout_id} 有 "
+                f"{lay.params['綠帶收邊排_平行服務道路侵入長度_m']} m 的平行服務道路"
+                "延進收邊排"
+            )
+        assert 有 > 0, f"偏斜 {deg}° 必須有候選同時具備收邊排與平行服務道路"
 
 
 def test_收邊道路不得計入主要或次要道路():
@@ -2155,9 +2276,13 @@ def test_正向的淘汰理由與既有失效型態分開():
         理由 = " ".join(rep.rejections)
     except GenerationError as e:
         理由 = str(e).split("★ 全部候選被否決時")[0]
-    if "正向" in 理由:
-        assert "順基地軸" in 理由, "正向專屬的失效必須指出可切回順基地軸"
-        assert "新失效路徑" in 理由, "必須說明這與既有型態不是同一件事"
+    # ★ 不用 `if ... in`：條件式斷言在條件不成立時是**零斷言通過**
+    #   （初版第 T-3 條病態）。先把前提斷言出來。
+    assert "正向" in 理由, (
+        f"測資前提：45 度斜長條必須觸發正向專屬的失效訊息，實得：{理由[:200]}"
+    )
+    assert "順基地軸" in 理由, "正向專屬的失效必須指出可切回順基地軸"
+    assert "新失效路徑" in 理由, "必須說明這與既有型態不是同一件事"
 
 
 def test_混合方位交界不得出現次門檻碎塊或一維幾何():

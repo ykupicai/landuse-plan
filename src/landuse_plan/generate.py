@@ -1615,6 +1615,8 @@ def _build_one(
         含規則推定 = True
     ranked = [b for b in rank_blocks(available, site_geom, d) if eligible(b)]
     park_geom: BaseGeometry | None = None
+    park_pick = "切塊"
+    park_pick_max = None
     for blk in ranked[:_MAX_CUT_ATTEMPTS]:
         if blk.area <= park_area + _AREA_EPS:
             continue
@@ -1640,11 +1642,15 @@ def _build_one(
         #   「一塊集中」是使用者的決定，不能改；能改的是在單塊約束下**取最大的那塊**。
         #   仍限定在 `ranked[:_MAX_CUT_ATTEMPTS]` 內，方位偏好不因此失效。
         cands = [b for b in ranked[:_MAX_CUT_ATTEMPTS] if b.area >= P.鄰里公園最小面積_m2]
+        park_pick_max = round(max((b.area for b in cands), default=0.0), 2)
         whole = max(
             cands, key=lambda b: (round(b.area, 6), round(b.bounds[0], 6))
         ) if cands else None
+        park_pick = "整塊指派_取排序前段中最大"
         if whole is None:
             whole = next((b for b in ranked if b.area >= P.鄰里公園最小面積_m2), None)
+            park_pick = "整塊指派_退回全域第一塊達最小量體者"
+            park_pick_max = round(whole.area, 2) if whole is not None else 0.0
         if whole is None:
             return (
                 "配不出達最小量體的集中鄰里公園"
@@ -1798,6 +1804,18 @@ def _build_one(
     # ★ 曾試過 mitre join 想消掉圓角，實測**更糟**：平行偏差平均 4.81°、最大 66.5°、
     #   深度 44.5~55.5 m——mitre 在折點拉出尖角，等寬帶就不等寬了。維持 round。
     收邊道路 = [a for a in axes if "收邊道路" in a.role]
+    # ★ 平行服務道路**不得延進收邊排**：它們是正向的，延進去就會與順界線的收邊
+    #   道路夾出一片片細長楔形，那正是混合方位要避免的東西。裁切範圍已經限在
+    #   正向格網區，這裡把「有沒有真的限住」量出來——只靠註解說明的紀律，
+    #   改壞了不會有任何徵兆。
+    apron_region = _polygonal(core.difference(apron.grid_zone)) if apron.depth_m else None
+    平行侵入 = 0.0
+    if apron_region is not None and not apron_region.is_empty:
+        平行侵入 = sum(
+            a.line.intersection(apron_region).length
+            for a in axes
+            if "與主軸平行" in a.role
+        )
     收邊平行偏差 = None
     收邊深度均勻性 = None
     if 收邊道路 and not gb_union.is_empty:
@@ -1986,6 +2004,11 @@ def _build_one(
         "鄰里公園_面積_m2": round(sum(g.area for u, g in assigned if u == "公園"), 1),
         "鄰里公園_目標面積_m2": round(park_area, 1),
         "鄰里公園_塊數": sum(1 for u, _g in assigned if u == "公園"),
+        # ★ 取法與「當時可選的最大塊」都記下來。單塊約束下公園常常只能整塊指派，
+        #   而「取第一塊達最小量體的」與「取最大的」差別很大：前者讓三十六點短少
+        #   （實測方整基地掉到 7.86%）。只記面積看不出是哪一種取法造成的。
+        "鄰里公園_取法": park_pick,
+        "鄰里公園_整塊指派可選最大_m2": park_pick_max,
         "面積結算順序": (
             "公園（單塊約束，先結算實得面積）→ 滯洪（殘額 ＝ 範圍內公設目標 − 隔離綠帶 "
             "− 道路 − 公園**實得**面積）。★ 與 `作業順序` 的第 4／6 步順序不同是刻意的："
@@ -2002,6 +2025,7 @@ def _build_one(
             round((core.area - apron.grid_zone.area) / site_area, 4)
             if apron.depth_m and site_area else None
         ),
+        "綠帶收邊排_平行服務道路侵入長度_m": round(平行侵入, 2),
         "綠帶收邊排_與綠帶平行偏差": 收邊平行偏差,
         "綠帶收邊排_平行容差_度": P.綠帶收邊排平行容差_度,
         # ★ 主要量法：那一排是不是**等寬帶**。全距趨近 0 才是「順綠帶走」。
