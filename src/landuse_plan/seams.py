@@ -85,6 +85,15 @@ class Frontage:
     road_width_min_m: float | None = None
     road_width_max_m: float | None = None
     road_width_dispersed: bool = False
+    # 這一段介面**實際的邊界線幾何**（LineString／MultiLineString，EPSG:3826）。
+    #
+    # ★ ticket 06R 新增。為什麼非要它不可：生成器要把出入口開在臨路段「上」、
+    #   要沿農業區介面向內 10 公尺劃隔離綠帶——這兩件事都需要那一段邊界的
+    #   **線本身**，`mid`（中點群重心）與 `length_m` 給不了。
+    #   替代作法是讓 06R 自己再從 `zone_polys` 重新判一次哪幾段臨路／毗鄰農業區，
+    #   但那會變成**第二套量測方法**：兩套一旦分岔，判讀圖說的義務側與生成器
+    #   實際劃的綠帶就會不一致，而兩邊都印得出漂亮的數字。單一量測來源。
+    boundary: Any = None
 
 
 @dataclass(frozen=True)

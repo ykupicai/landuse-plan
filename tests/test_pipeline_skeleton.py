@@ -20,12 +20,22 @@ from landuse_plan.site import read_site, synthetic_square
 # ---------------------------------------------------------------- 確定性
 
 
+# 合成基地沒有周邊圖資，判讀量不到臨計畫道路段，而 ticket 06R 的生成器在
+# **不知道出入口在哪時硬錯**（初版就是這樣產出無出入口的配置）。合成基地測試
+# 因此必須**明白宣告**假設出入口方位；宣告會寫進方案 params 與 run_state，
+# 並標明輸出不得送審。這不是逃生門的濫用，是把原本隱含的假設寫出來。
+SYNTHETIC_ACCESS = {"assumed_access": "北"}
+
+
 def test_generate為確定性():
-    """同輸入同參數必得同輸出。ticket 06 的參數掃描會繼承這條紀律。"""
-    site = synthetic_square(100)
+    """同輸入同參數必得同輸出。ticket 06R 的參數掃描會繼承這條紀律。"""
+    # 300×300 ＝ 9 公頃。★ 不用 1 公頃：那連十二點的最小面積門檻（3／5 公頃）
+    # 都過不了，本來就不是本案型的合法基地，而 06R 的街廓目標面積檔位是
+    # 0.7／1.1 公頃，在 1 公頃基地上切不出任何街廓（生成器會正確地硬錯）。
+    site = synthetic_square(300)
     ctx = build_context(site)
-    a = generate(site, ctx)
-    b = generate(site, ctx)
+    a = generate(site, ctx, dict(SYNTHETIC_ACCESS))
+    b = generate(site, ctx, dict(SYNTHETIC_ACCESS))
     assert [p.use for p in a[0].parcels] == [p.use for p in b[0].parcels]
     assert [round(p.area_m2, 9) for p in a[0].parcels] == [
         round(p.area_m2, 9) for p in b[0].parcels
@@ -62,7 +72,8 @@ def test_context缺資料時不得給假預設():
 
 def test_端到端產出比較表與狀態檔(tmp_path):
     xlsx = plan_case(
-        "synthetic:100", "骨架驗證", tmp_path, check_paths=False, substitute_land_area_m2=0.0
+        "synthetic:300", "骨架驗證", tmp_path, check_paths=False, substitute_land_area_m2=0.0,
+        gen_params=dict(SYNTHETIC_ACCESS),
     )
     assert xlsx.exists()
 
