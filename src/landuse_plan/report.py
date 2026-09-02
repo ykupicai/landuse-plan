@@ -123,6 +123,7 @@ def write_comparison(
             "門檻",
             "結果",
             "來源",
+            "門檻來源",
             "備註",
             "條文備註",
             "查證",
@@ -150,6 +151,10 @@ def write_comparison(
                     it.threshold if it.threshold is not None else "",
                     result,
                     it.provenance,
+                    # ★ 取嚴留痕：只印「15.0」而不說原本全國值是 8.0，
+                    #   審查者無從判斷這個門檻是誰要求的、也無從察覺
+                    #   Layer 2 有沒有真的生效。
+                    it.門檻來源,
                     it.note,
                     it.條文備註,
                     it.查證,

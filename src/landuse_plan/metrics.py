@@ -104,6 +104,7 @@ def metrics_from_layout(
     #    對應 Gate 項目回「未完成判定」，這比給任何預設值都誠實。
     access_road_width_m: float | None = None,
     connection_width_m: float | None = None,
+    access_frontage_length_m: float | None = None,
     connection_severed_by_road: bool | None = None,
     setback_m: float | None = None,
     setback_required_boundary_count: int | None = None,
@@ -147,6 +148,9 @@ def metrics_from_layout(
         area_exemption=area_exemption,
         access_road_width_m=access_road_width_m,
         connection_width_m=connection_width_m,
+        # ★ Layer 2 的臨路長度。與 `connection_width_m`（十三點的頸部寬度）
+        #   是**不同對象**，刻意分成兩個欄位——共用一個欄位就等於把兩個條文合併。
+        access_frontage_length_m=access_frontage_length_m,
         connection_severed_by_road=connection_severed_by_road,
         setback_m=setback_m,
         setback_required_boundary_count=setback_required_boundary_count,

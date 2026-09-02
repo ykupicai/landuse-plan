@@ -584,6 +584,79 @@ def _frontages_for_ring(
     return out
 
 
+def longest_access_frontage(
+    reading: SiteReading, min_road_width_m: float
+) -> tuple[float | None, str]:
+    """臨**寬度 ≥`min_road_width_m` 計畫道路**之**最長單一連續**邊界段長度。
+
+    回 `(長度, 依據字串)`；沒有任何合格段時回 `(None, 理由)`——**不回 0.0**。
+    0.0 的語意是「量過且為零」，那與「這條規定不適用／量不到」是兩件事。
+
+    ★ 這是 **Layer 2**（善化四通 2(3)「其連接部分不小於 100 公尺，且應完整連接」）
+      的量值，**不是** Layer 1 十三點的頸部寬度。兩者量的是不同對象；
+      共用一個欄位就等於把兩個條文合併。
+
+    ★ 兩個子決定（`layer2_善化都市計畫.yaml` 的 `子決定_多段臨路如何合計`）：
+      ①**取最長的單一連續段，不加總**——依原款末句「且應完整連接」；
+        否則三段各 40 公尺的零星臨路會合計成 120 公尺而通過。
+      ②**僅計臨寬度 ≥15 公尺計畫道路者**——同款前半之限定。
+      ⚠ 善化案只有一段臨路（153.7 公尺），**該案無法驗證這兩個子決定**，
+        由合成幾何測試釘住。
+
+    ★ 「連續」以**邊界線的連通零件**判定，不是以判讀的介面分組判定：
+      同一組介面的邊界線可能是不相接的兩段（判讀依「相鄰同類」合併，
+      而首尾接回只在同一個環內進行）。拿分組長度當連續段長度會高估。
+    """
+    if reading is None or not reading.access_frontages:
+        return None, "查無臨計畫道路之邊界段，Layer 2 連接部分長度無量值。"
+    合格: list[tuple[float, Frontage]] = []
+    不合格: list[str] = []
+    for f in reading.access_frontages:
+        if f.road_width_m is None:
+            不合格.append(f"{f.compass}側 {f.length_m:,.1f} m（該處路寬未量得）")
+            continue
+        if f.road_width_m < min_road_width_m:
+            不合格.append(
+                f"{f.compass}側 {f.length_m:,.1f} m（該處路寬 {f.road_width_m:,.1f} m "
+                f"< {min_road_width_m:g} m）"
+            )
+            continue
+        if f.boundary is None:
+            不合格.append(f"{f.compass}側 {f.length_m:,.1f} m（缺邊界線幾何）")
+            continue
+        for part in _line_parts(f.boundary):
+            合格.append((part.length, f))
+    if not 合格:
+        return None, (
+            f"無臨寬度 ≥{min_road_width_m:g} 公尺計畫道路之邊界段"
+            + ("；已排除：" + "、".join(不合格) if 不合格 else "")
+            + "。Layer 2 連接部分長度無量值（≠ 為零）。"
+        )
+    合格.sort(key=lambda t: (-round(t[0], 6), t[1].compass))
+    best_len, best_f = 合格[0]
+    basis = (
+        f"取最長的**單一連續**臨路段：{best_f.compass}側 {best_len:,.1f} m"
+        f"（該處劃設路寬 {best_f.road_width_m:,.1f} m ≥ {min_road_width_m:g} m）。"
+        f"合格段共 {len(合格)} 段"
+        + ("（長度：" + "、".join(f"{L:,.1f}" for L, _ in 合格[:5]) + " m）" if len(合格) > 1 else "")
+        + "。★ **不加總**：依善化四通 2(3) 末句「且應完整連接」，"
+        "三段各 40 公尺的零星臨路不得合計成 120 公尺而通過。"
+        + ("　已排除：" + "、".join(不合格) + "。" if 不合格 else "")
+    )
+    return round(best_len, 1), basis
+
+
+def _line_parts(geom: BaseGeometry) -> list[LineString]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, LineString):
+        return [geom]
+    out: list[LineString] = []
+    for g in getattr(geom, "geoms", ()):
+        out.extend(_line_parts(g))
+    return out
+
+
 # ---------------------------------------------------------------- 既有街道端頭
 
 

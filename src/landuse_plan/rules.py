@@ -2,9 +2,29 @@
 """判準載入：Layer 1（全國規範）＋ Layer 2（個別都市計畫加碼），兩層取嚴。
 
 ★ ticket 01 立好 RuleSet 的形狀；**ticket 02** 補齊 Layer 1 全部可計算條文
-  （ratio / width / geometry / intensity 四型共 11 條）與待人工確認清單。
-  Layer 2 的取嚴合併由 **ticket 03** 補——本檔的 `layer2_path` 參數維持現狀，
-  ticket 02 未動。
+  （ratio / width / geometry / intensity 四型共 11 條）與待人工確認清單；
+  **ticket 06R3 A 部**接上 Layer 2 的取嚴合併（原 ticket 03）。
+
+## 合併規則（CLAUDE.md 三）
+
+| Layer 2 項目 | 有 `對應layer1` | 處置 |
+|---|---|---|
+| 同一量測對象、門檻較嚴 | 有 | **取嚴**，覆寫該 Layer 1 條的門檻，並留痕 |
+| 同一量測對象、門檻較鬆 | 有 | 保留 Layer 1（取嚴是雙向的），並留痕 |
+| **不同量測對象** | **無** | **獨立新增一條**，不與任何 Layer 1 條合併 |
+
+★★ 第三列是本檔最容易做錯的地方。善化 Layer 2 的「連接部分 ≥100 公尺」量的是
+   **臨路長度**，而 Layer 1 十三點的「連接部分 ≥30 公尺」量的是**基地頸部寬度**
+   ——條文用語相同、量測對象不同。把它掛到十三點上會拿臨路長度去卡形狀。
+   本產線先前正是在十三點上犯過這個錯（拿道路接觸長度 156 m 去填形狀條文）。
+   判別法只有一個：**YAML 有沒有寫 `對應layer1`**。沒寫就是獨立項，
+   載入端**不得**依 id 相同或名稱相似自行配對。
+
+## 取嚴要留痕
+
+覆寫後的 `Rule.門檻來源` 記「Layer 2 加碼（<計畫區>）：全國 X → 本計畫區 Y」，
+一路帶到 `GateItem.門檻來源` 與比較表。只印 15% 而不說原本是 10%，
+審查者無從判斷是誰要求的，也無從察覺 Layer 2 有沒有真的生效。
 """
 from __future__ import annotations
 
@@ -32,6 +52,8 @@ class Rule:
     備註: str = ""
     查證: str = ""
     層級: str = "layer1"
+    # 門檻是哪一層給的；空字串 ＝ 單一來源。取嚴合併後由 `_merge_layer2` 填。
+    門檻來源: str = ""
 
     def threshold_for(self, target_zone: str) -> float | None:
         """門檻可能依變更後分區而異（例：三十四點住宅區 40%、工業區 30%）。"""
@@ -66,6 +88,12 @@ class RuleSet:
     rules: tuple[Rule, ...]
     layer2_plan_area: str | None = None
     layer2_missing: bool = False
+    # 本次實際套用的 Layer 2 檔（供輸出端與稽核回查）。缺檔時為空。
+    layer2_source: str = ""
+    layer2_法源: str = ""
+    layer2_法源出處: str = ""
+    # 取嚴留痕：`{rule_id: 說明}`。
+    layer2_overrides: tuple[tuple[str, str], ...] = field(default_factory=tuple)
     sources: tuple[str, ...] = field(default_factory=tuple)
     # 不可計算條文。**刻意與 rules 分開**——進了 rules 就會出現在 Gate 逐項表，
     # 等於宣稱檢核過了。理由見 seams.ManualItem。
@@ -122,11 +150,110 @@ def _parse_manual_items(doc: dict) -> list[ManualItem]:
     return out
 
 
+_STRICTER = {"gte": max, "lte": min}
+
+
+def find_layer2(plan_area: str | None, rules_dir: Path | None = None) -> Path | None:
+    """依計畫區名找 Layer 2 判準檔。
+
+    ★ 以檔內的 `計畫區` 欄為準，**不是檔名**。檔名只是慣例，改名或多語系命名都可能
+      讓比對失效，而失效的後果是靜默走回「只查全國規範」——那正是本層要擋的錯誤。
+    ★ 同一計畫區有多個檔時**硬錯**：不猜哪一份才算數。
+    """
+    if not plan_area:
+        return None
+    d = rules_dir or DEFAULT_RULES_DIR
+    hits: list[Path] = []
+    for f in sorted(d.glob("layer2_*.yaml")):
+        try:
+            doc = yaml.safe_load(f.read_text(encoding="utf-8")) or {}
+        except Exception:  # noqa: BLE001 — 壞檔不得擋住整條產線，但要被看見
+            continue
+        if str(doc.get("計畫區", "")).strip() == plan_area.strip():
+            hits.append(f)
+    if len(hits) > 1:
+        raise ValueError(
+            f"計畫區「{plan_area}」有多份 Layer 2 判準檔：{[str(h) for h in hits]}。"
+            "不得自行挑一份——加碼規定不同會直接改變法定判定。請合併或移除多餘者。"
+        )
+    return hits[0] if hits else None
+
+
+def _merge_layer2(
+    rules: list[Rule], doc2: dict, plan_area: str
+) -> tuple[list[Rule], list[tuple[str, str]]]:
+    """把 Layer 2 併進 Layer 1：同對象取嚴、無對應者獨立新增。"""
+    out = list(rules)
+    overrides: list[tuple[str, str]] = []
+    by_id = {r.id: i for i, r in enumerate(out)}
+    for r2 in _parse_rules(doc2, "layer2"):
+        target = r2.spec.get("對應layer1")
+        if not target:
+            # ★ 獨立項。**不得**依 id 相同或名稱相似自行配對——
+            #   量測對象不同的兩條合併，就是把一個條文的量值拿去卡另一個條文。
+            out.append(
+                Rule(
+                    id=r2.id, 名稱=r2.名稱, 條號=r2.條號, 類型=r2.類型, 級別=r2.級別,
+                    provenance=r2.provenance, spec=r2.spec, 備註=r2.備註, 查證=r2.查證,
+                    層級="layer2",
+                    門檻來源=f"Layer 2 獨立項（{plan_area}）：全國規範無對應條文",
+                )
+            )
+            overrides.append(
+                (r2.id, f"Layer 2 獨立新增（{plan_area}）：全國規範無對應條文，不與任何 Layer 1 條合併")
+            )
+            continue
+        if target not in by_id:
+            raise ValueError(
+                f"Layer 2 項目 `{r2.id}` 宣告 `對應layer1: {target}`，"
+                f"但 Layer 1 沒有這一條。id 打錯會讓加碼門檻**靜默消失**，故硬錯。"
+            )
+        i = by_id[target]
+        base = out[i]
+        cmp_op = str(r2.spec.get("比較", base.spec.get("比較", "gte")))
+        pick = _STRICTER.get(cmp_op)
+        if pick is None:
+            raise ValueError(f"Layer 2 項目 `{r2.id}` 的比較運算子 `{cmp_op}` 無法判斷何者較嚴")
+        th1, th2 = base.spec.get("門檻"), r2.spec.get("門檻")
+        if isinstance(th1, dict) or isinstance(th2, dict):
+            raise ValueError(
+                f"Layer 2 項目 `{r2.id}` 或其對應的 Layer 1 條門檻依分區而異（dict），"
+                "本產線尚未實作分區別的取嚴合併——硬錯優於猜一個分區的值。"
+            )
+        strict = pick(float(th1), float(th2))
+        來源 = (
+            f"Layer 2 加碼（{plan_area}　{r2.條號}）：全國 {float(th1):g} → 本計畫區 "
+            f"{float(th2):g}，取嚴後 {strict:g}"
+            if strict != float(th1)
+            else (
+                f"Layer 1（全國 {float(th1):g}）：本計畫區（{r2.條號}）另有 "
+                f"{float(th2):g}，取嚴後仍為全國值"
+            )
+        )
+        spec = dict(base.spec)
+        spec["門檻"] = strict
+        # ★ `條號` 維持 **Layer 1 的條號**，不串成「十四／四通2(3)」。
+        #   條號是該條文的識別（下游與測試都以它定位「十四點」），
+        #   把兩層串在一起會讓「十四點」這個 key 消失——實測踩過：
+        #   04b 的端到端測試以 `("十四", "聯外道路寬度")` 取值，串接後直接 KeyError。
+        #   Layer 2 的條號改記在 `門檻來源` 與 `查證`，追溯性不減。
+        out[i] = Rule(
+            id=base.id, 名稱=base.名稱, 條號=base.條號,
+            類型=base.類型, 級別=base.級別, provenance=base.provenance, spec=spec,
+            備註=(base.備註 + "　★ " + 來源 + "。" + r2.備註).strip(),
+            查證=(base.查證 + "／" + r2.查證).strip("／"),
+            層級="layer1+layer2", 門檻來源=來源,
+        )
+        overrides.append((base.id, 來源))
+    return out, overrides
+
+
 def load_ruleset(
     layer1_path: Path | None = None,
     layer2_path: Path | None = None,
     *,
     plan_area: str | None = None,
+    rules_dir: Path | None = None,
 ) -> RuleSet:
     """載入判準。
 
@@ -154,8 +281,24 @@ def load_ruleset(
             "空的判準集會讓每一個方案都被判成『通過』，因此這裡硬停。"
         )
 
-    # ticket 03 會在此加入 Layer 2 載入與「同 id 取嚴」合併。
-    layer2_missing = layer2_path is None
+    # ── Layer 2（ticket 06R3 A 部）
+    l2 = layer2_path or find_layer2(plan_area, rules_dir)
+    overrides: list[tuple[str, str]] = []
+    l2_法源 = l2_出處 = ""
+    if l2 is not None and Path(l2).exists():
+        doc2 = yaml.safe_load(Path(l2).read_text(encoding="utf-8")) or {}
+        area = str(doc2.get("計畫區", plan_area or "")).strip()
+        rules, overrides = _merge_layer2(rules, doc2, area)
+        manual_items = manual_items + _parse_manual_items(doc2)
+        sources.append(str(l2))
+        l2_法源 = str(doc2.get("法源", ""))
+        l2_出處 = str(doc2.get("法源出處", ""))
+        layer2_missing = False
+    else:
+        # ★ 語意不變（ticket 03 的既有紀律）：找不到該計畫區的 Layer 2 檔就是缺檔，
+        #   下游**必須**顯示「Layer 2 未建檔，Gate 結果僅供參考」。
+        #   本票讓善化有檔了，但這條路徑是給**其他**計畫區用的，不得拆掉。
+        layer2_missing = True
 
     return RuleSet(
         法源=doc1.get("法源", ""),
@@ -164,6 +307,10 @@ def load_ruleset(
         rules=tuple(rules),
         layer2_plan_area=plan_area,
         layer2_missing=layer2_missing,
+        layer2_source=str(l2) if (l2 is not None and not layer2_missing) else "",
+        layer2_法源=l2_法源,
+        layer2_法源出處=l2_出處,
+        layer2_overrides=tuple(overrides),
         sources=tuple(sources),
         manual_items=tuple(manual_items),
     )

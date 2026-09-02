@@ -23,7 +23,13 @@ from .generate import generate_with_report
 from .metrics import metrics_from_layout
 from .paths import DataPaths, load_data_paths
 from .readmap import write_reading_map
-from .reading import read_surroundings, reading_from_dict, reading_to_dict, write_reading_json
+from .reading import (
+    longest_access_frontage,
+    read_surroundings,
+    reading_from_dict,
+    reading_to_dict,
+    write_reading_json,
+)
 from .report import write_comparison, write_site_analysis
 from .rules import load_ruleset
 from .runstate import RunState
@@ -366,6 +372,17 @@ def plan_case(
         state.warn(
             f"Layer 2 未建檔（{context.plan_area or '計畫區未判定'}）：Gate 結果僅供參考"
         )
+    else:
+        state.data["Layer2"] = {
+            "計畫區": context.plan_area,
+            "法源": ruleset.layer2_法源,
+            "法源出處": ruleset.layer2_法源出處,
+            "判準檔": ruleset.layer2_source,
+            "取嚴留痕": [f"{rid}：{txt}" for rid, txt in ruleset.layer2_overrides],
+        }
+        for rid, txt in ruleset.layer2_overrides:
+            if "加碼" in txt or "獨立項" in txt:
+                state.warn(f"★ Layer 2 生效（{rid}）：{txt}")
 
     # 代用地：允許以**比例**宣告，不強迫使用者換算成平方公尺。
     #
@@ -392,6 +409,30 @@ def plan_case(
     reading = context.reading
     connection_width_m = reading.connection_width_m if reading is not None else None
     access_road_width_m = reading.access_road_width_m if reading is not None else None
+
+    # ── Layer 2 的臨路長度（善化四通 2(3)）。
+    #
+    # ★ 合格道路的最小寬度**不另建常數**：它就是同一款前半的「寬度 15 公尺以上
+    #   計畫道路」，也就是 Layer 2 `access_road_width` 那一條的門檻。
+    #   另寫一個 15.0 在程式裡，換計畫區時兩個數字會各自漂移。
+    # ★ 只在該計畫區真的有這一條時才量：沒有這條規定的計畫區量了也沒有人用，
+    #   而多一個欄位有值會讓人以為它被檢核過。
+    access_frontage_length_m = None
+    afl_rule = ruleset.by_id("access_frontage_length")
+    if afl_rule is not None and reading is not None:
+        w_rule = ruleset.by_id("access_road_width")
+        min_w = w_rule.threshold_for(target_zone) if w_rule is not None else None
+        access_frontage_length_m, afl_basis = longest_access_frontage(
+            reading, float(min_w) if min_w is not None else 0.0
+        )
+        state.data["Layer2_連接部分長度_m"] = access_frontage_length_m
+        state.data["Layer2_連接部分長度依據"] = afl_basis
+        if access_frontage_length_m is None:
+            state.warn(
+                "Layer 2「連接部分長度」無量值："
+                + afl_basis
+                + " 該項回「未完成判定」，不得逕判不通過。"
+            )
     if reading is None:
         state.warn(
             "本次執行未進行基地周邊條件判讀（判讀需資料層），十三點（連接部分寬度）"
@@ -439,6 +480,8 @@ def plan_case(
             #   從來沒有人把它傳下去；十三點則從無來源。
             connection_width_m=connection_width_m,
             access_road_width_m=access_road_width_m,
+            # ★ 與 `connection_width_m`（十三點頸部寬度）是**不同對象**的兩個欄位。
+            access_frontage_length_m=access_frontage_length_m,
         )
         rows.append((layout, evaluate(metrics, ruleset)))
     state.done(

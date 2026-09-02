@@ -38,6 +38,7 @@ SRC = ROOT / "src" / "landuse_plan"
 RULES = ROOT / "config" / "rules" / "公設配置策略.yaml"
 T = "tests/test_generate_06r.py::"
 G = "tests/test_generate_subdivision.py::"
+L2 = "tests/test_layer2_06r3.py::"
 
 CASES = [
 
@@ -478,6 +479,80 @@ CASES = [
      "    if 公園綠地面積 < (P.公園綠地目標比例 + P.餘裕) * site_area - 1.0:",
      "    if False:",
      T + "test_公園綠地達三十六點目標且不得大幅超額"),
+
+    # ══════════════════ 06R3 A 部：Layer 2 取嚴合併
+    ("Layer 2 完全不載入（靜默走回只查全國規範）", SRC / "rules.py",
+     "    l2 = layer2_path or find_layer2(plan_area, rules_dir)",
+     "    l2 = layer2_path",
+     L2 + "test_依計畫區自動載入layer2並取嚴"),
+    ("取嚴改成取寬（min/max 對調）", SRC / "rules.py",
+     "_STRICTER = {\"gte\": max, \"lte\": min}",
+     "_STRICTER = {\"gte\": min, \"lte\": max}",
+     L2 + "test_依計畫區自動載入layer2並取嚴"),
+    ("★★ 無對應的獨立項自行掛到十三點上", SRC / "rules.py",
+     "        target = r2.spec.get(\"對應layer1\")",
+     "        target = r2.spec.get(\"對應layer1\") or \"connection_width\"",
+     L2 + "test_連接部分長度是獨立項_不得掛在十三點上"),
+    ("取嚴不留痕（門檻來源留空）", SRC / "rules.py",
+     "            層級=\"layer1+layer2\", 門檻來源=來源,",
+     "            層級=\"layer1+layer2\", 門檻來源=\"\",",
+     L2 + "test_取嚴後必須留痕_看得出原全國值是多少"),
+    ("門檻來源到不了 GateItem", SRC / "evaluate.py",
+     "        門檻來源=rule.門檻來源,", "        門檻來源=\"\",",
+     L2 + "test_門檻來源進比較表"),
+    ("合併後把兩層條號串在一起（十四點這個 key 會消失）", SRC / "rules.py",
+     "            id=base.id, 名稱=base.名稱, 條號=base.條號,\n"
+     "            類型=base.類型,",
+     "            id=base.id, 名稱=base.名稱, 條號=f\"{base.條號}／{r2.條號}\",\n"
+     "            類型=base.類型,",
+     L2 + "test_合併後條號仍是layer1的條號"),
+    ("Layer 2 依檔名比對而不是檔內計畫區欄", SRC / "rules.py",
+     "        if str(doc.get(\"計畫區\", \"\")).strip() == plan_area.strip():",
+     "        if plan_area.strip() in f.stem:",
+     L2 + "test_依檔內計畫區欄比對_不是檔名"),
+    ("同一計畫區有多份 Layer 2 時取第一份", SRC / "rules.py",
+     "    if len(hits) > 1:", "    if False:",
+     L2 + "test_同一計畫區有多份layer2必須硬錯"),
+    ("對應的 id 打錯時靜默略過（加碼門檻無聲消失）", SRC / "rules.py",
+     "        if target not in by_id:", "        if False:",
+     L2 + "test_對應layer1的id打錯必須硬錯"),
+    ("缺 Layer 2 時不標記 missing（警語路徑失效）", SRC / "rules.py",
+     "        layer2_missing = True\n\n    return RuleSet(",
+     "        layer2_missing = False\n\n    return RuleSet(",
+     L2 + "test_缺layer2的計畫區仍走警語路徑"),
+    ("Layer 2 的待人工確認項目不合併", SRC / "rules.py",
+     "        manual_items = manual_items + _parse_manual_items(doc2)",
+     "        manual_items = manual_items",
+     L2 + "test_layer2的待人工確認項目不得進Gate逐項表"),
+
+    # ══════════════════ 06R3 A 部：Layer 2 臨路長度（⚠善化零覆蓋的子決定）
+    ("多段臨路改成加總（零星臨路會湊過 100 公尺）", SRC / "reading.py",
+     "    合格.sort(key=lambda t: (-round(t[0], 6), t[1].compass))\n"
+     "    best_len, best_f = 合格[0]",
+     "    合格.sort(key=lambda t: (-round(t[0], 6), t[1].compass))\n"
+     "    best_len, best_f = sum(x[0] for x in 合格), 合格[0][1]",
+     L2 + "test_多段臨路取最長連續段_不加總"),
+    ("不篩道路寬度（臨 12 公尺路的長段也算）", SRC / "reading.py",
+     "        if f.road_width_m < min_road_width_m:",
+     "        if False:",
+     L2 + "test_只計臨寬度足夠之計畫道路"),
+    ("用判讀的分組長度而不是邊界線的連通零件", SRC / "reading.py",
+     "        for part in _line_parts(f.boundary):\n"
+     "            合格.append((part.length, f))",
+     "        合格.append((f.length_m, f))",
+     L2 + "test_同一介面的不相接兩段不得當成一段"),
+    ("無合格段時回 0.0 而不是 None", SRC / "reading.py",
+     "    if not 合格:\n        return None, (",
+     "    if not 合格:\n        return 0.0, (",
+     L2 + "test_無合格段時回None不回零"),
+    ("pipeline 用寫死的 15.0 而不是 Layer 2 的門檻", SRC / "pipeline.py",
+     "        min_w = w_rule.threshold_for(target_zone) if w_rule is not None else None",
+     "        min_w = 0.0",
+     L2 + "test_pipeline端到端_layer2生效且臨路長度接得上"),
+    ("pipeline 不把臨路長度傳給 metrics（接線漏掉）", SRC / "pipeline.py",
+     "            access_frontage_length_m=access_frontage_length_m,",
+     "            access_frontage_length_m=None,",
+     L2 + "test_pipeline端到端_layer2生效且臨路長度接得上"),
 
 ]
 
