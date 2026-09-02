@@ -1023,10 +1023,13 @@ def _plan_axes_spine(
     spine = clip_line_component(spine_full, core_w, Point(0.0, 0.0))
     if spine is None or spine.length < MIN_SPINE_LEN_M:
         got = 0.0 if spine is None else spine.length
+        # ★ 原本把非正向的情形一律印成「順基地軸」——06R3 新增 `主導邊界` 之後，
+        #   主導邊界基準的失效訊息會**指名另一個基準**，使用者照它去調就調錯地方。
+        #   換維度時，寫死列舉的訊息不會報錯，只會開始說謊。
         base = (
-            f"（方位基準 {orientation}，主軸 {axis_deg:g}°）"
-            if orientation == "正向"
-            else "（方位基準 順基地軸，主軸沿出入口內向法向）"
+            f"（方位基準 {orientation}，主軸 {axis_deg:g}°"
+            + ("，沿出入口內向法向" if orientation == "順基地軸" else "")
+            + "）"
         )
         if orientation == "正向":
             return (
@@ -2002,6 +2005,7 @@ def _build_one(
                 "實案形心距基地形心 28.2 m（＝對角線 4.9%）且不貼基地界線。"
                 "★ 區位偏好置中，但**出流路徑仍受 `drainage_outlet` 拘束**"
                 "（不得排入農業灌溉渠道、須往道路側溝排）——兩者是兩件事。"
+                "　" + d_det.basis
             ),
             computed=True,
         )
@@ -2081,10 +2085,26 @@ def _build_one(
         #   仍限定在 `ranked[:_MAX_CUT_ATTEMPTS]` 內，方位偏好不因此失效。
         cands = [b for b in ranked[:_MAX_CUT_ATTEMPTS] if b.area >= P.鄰里公園最小面積_m2]
         park_pick_max = round(max((b.area for b in cands), default=0.0), 2)
-        whole = max(
-            cands, key=lambda b: (round(b.area, 6), round(b.bounds[0], 6))
-        ) if cands else None
-        park_pick = "整塊指派_取排序前段中最大"
+        # ★★ **取「夠大且最接近目標」，不是無條件取最大。**
+        #
+        #   06R2 由「取第一塊達最小量體的」改為「取最大」，理由是前者讓三十六點
+        #   短少（方整基地掉到 7.86%）。但無條件取最大在**目標很小**時反向失控：
+        #   實測（偏斜 19° 基地、公園目標 3,810 ㎡）整塊指派取了一塊
+        #   **20,672 ㎡（2.07 公頃）** 的街廓，公設實際比例衝到 **0.5556**
+        #   （目標 0.3550）——超額 20 個百分點，而「超額」在 params 裡只是個數字。
+        #   兩個極端的共同修法：先取**達目標者中最小的**（超額最少）；
+        #   全都不達目標時才退回取最大（那才是短少的情形，取最大是對的）。
+        #   ★ 這兩支路徑要分別留痕，否則「取法」欄看不出走的是哪一支。
+        達標 = [b for b in cands if b.area >= park_area - _AREA_EPS]
+        if 達標:
+            whole = min(達標, key=lambda b: (round(b.area, 6), round(b.bounds[0], 6)))
+            park_pick = "整塊指派_取達目標者中最小（超額最少）"
+        elif cands:
+            whole = max(cands, key=lambda b: (round(b.area, 6), round(b.bounds[0], 6)))
+            park_pick = "整塊指派_無達標者取可選最大（短少最少）"
+        else:
+            whole = None
+            park_pick = "整塊指派_取排序前段中最大"
         if whole is None:
             whole = next((b for b in ranked if b.area >= P.鄰里公園最小面積_m2), None)
             park_pick = "整塊指派_退回全域第一塊達最小量體者"
@@ -2113,7 +2133,9 @@ def _build_one(
     #   地下式」那條註記在旁邊，看不出公設短少。
     #   獨立型式有 `det_residual` 依**實得**公園面積重算的機制（06R 修過一次），
     #   合併型式當時漏了同一件事。
+    合併補配_m2 = 0.0
     if merged:
+        合併補配_m2 = max(0.0, det_residual)
         det_placements = (
             (("滯洪池", det_residual, d_det),) if det_residual > _AREA_EPS else ()
         )
@@ -2277,8 +2299,20 @@ def _build_one(
         [a.line for a in axes if a.tier in ("主要道路", "次要道路")]
     ) if any(a.tier in ("主要道路", "次要道路") for a in axes) else None
     主次_內, 主次_總 = grid_share(主次軸, grid_base, tol) if 主次軸 is not None else (0.0, 0.0)
-    主次_正向佔比 = round(主次_內 / 主次_總, 4) if 主次_總 > 0 else None
+    主次_對位佔比 = round(主次_內 / 主次_總, 4) if 主次_總 > 0 else None
     主次_偏離 = weighted_grid_deviation(主次軸, grid_base) if 主次軸 is not None else None
+    # ★ 對**正向**的同一組量值一併保留（06R2 的驗收口徑）。
+    #   06R3 換基準時把這兩個 key 改名成「對位基準格網」，於是「主次要道路是不是
+    #   正向」這個問題**在交付物上消失了**——而 `正向` 基準仍是合法選項，
+    #   切回去時沒有任何欄位回答得了它。兩個口徑並列，並在量測定義裡說清楚
+    #   `grid_base == 0` 時兩者必然同值。
+    主次_正_內, 主次_正_總 = (
+        grid_share(主次軸, 0.0, tol) if 主次軸 is not None else (0.0, 0.0)
+    )
+    主次_正向佔比 = round(主次_正_內 / 主次_正_總, 4) if 主次_正_總 > 0 else None
+    主次_對正向偏離 = (
+        weighted_grid_deviation(主次軸, 0.0) if 主次軸 is not None else None
+    )
     # 交付的道路面**邊界**（review 在 06R／06R2 上用的同一個口徑，供前後對照）
     邊界_內, 邊界_總 = grid_share(road_final, grid_base, tol)
     邊界_正向佔比 = round(邊界_內 / 邊界_總, 4) if 邊界_總 > 0 else None
@@ -2439,6 +2473,30 @@ def _build_one(
             "但二十五點本身沒有「兩處」這個數字。"
         ),
         "路口截角_m": P.路口截角_m,
+        # ★ 合併型式下這一塊**既是公園也是滯洪池**，故兩組欄位都報同一塊的面積，
+        #   並明白寫「不可相加」。原本 `鄰里公園_面積_m2` 在合併時是 **0**，
+        #   於是「公園達最小可用量體」這件事在合併候選上**看起來全部不合格**，
+        #   而三十六點的分子其實已經含了它——報表自相矛盾且無人報錯。
+        # 三個比例的**分母**（＝申請變更總面積）。★ 交付物上原本沒有它，
+        # 於是任何要自行復算比例的人都得從別處猜分母——而三十四／三十六點
+        # 最容易抄錯的地方就是分母。
+        "基地面積_m2": round(site_area, 2),
+        "公園與滯洪為同一塊": merged,
+        # ★ 合併塊實得不足時另配一宗**獨立**滯洪補足殘額。這件事必須看得見：
+        #   否則「合併型式卻出現滯洪池用地」讀起來像 bug，而它其實是補配。
+        "滯洪_合併塊短少補配_m2": round(合併補配_m2, 1),
+        "滯洪_合併塊短少補配依據": (
+            "合併塊由整塊指派取得，實得可能小於「公園 ＋ 滯洪」目標；"
+            "殘額另配一宗獨立滯洪池補足，否則公設會安靜地短少"
+            "（實測 L 形基地短少基地的 5.9%、公設 0.2798 對目標 0.3550）。"
+            if merged else "獨立型式不適用"
+        ),
+        "公園滯洪面積不可相加": (
+            "★ `鄰里公園_面積_m2` 與 `滯洪池_面積_m2` 指向**同一塊**"
+            "「公園兼滯洪池」，兩者不可相加（相加會讓公設比例憑空多一份）。"
+            if merged
+            else "獨立型式：公園與滯洪為兩宗不同用地，面積可相加。"
+        ),
         "路口截角_處數": chamfered,
         # ★ 判定面的**中間量**寫進 params 再讓測試釘它：
         #   「只取主／次要道路」與「取全部道路面」兩個實作在處數上差 3~4 倍，
@@ -2470,7 +2528,17 @@ def _build_one(
         "主軸方位角_度": round(axis_deg % 180.0, 4),
         "主軸偏離基準格網_度": round(deviation_from(axis_deg % 180.0, grid_base), 4),
         "主軸偏離正向_度": round(deviation_from_cardinal(axis_deg % 180.0), 4),
-        "主次要道路_對位基準格網佔長度比": 主次_正向佔比,
+        "主次要道路_對位基準格網佔長度比": 主次_對位佔比,
+        "主次要道路_正向佔長度比": 主次_正向佔比,
+        "主次要道路_加權偏離正向_度": (
+            round(主次_對正向偏離, 4) if 主次_對正向偏離 is not None else None
+        ),
+        "主次要道路_方位量測定義": (
+            "兩個基準都報：`對位基準格網` 相對 `基準格網方位_度`（本方案的"
+            "`道路方位基準`），`正向` 相對 0°／90°。"
+            "★ `道路方位基準 == 正向` 時 `基準格網方位_度` 為 0，兩者必然同值——"
+            "**那正是方整基地上兩種基準零鑑別力的原因**，不是兩個量重複。"
+        ),
         "主次要道路_加權偏離基準格網_度": round(主次_偏離, 4) if 主次_偏離 is not None else None,
         "道路邊界_對位基準格網佔長度比": 邊界_對位佔比,
         "道路邊界_加權偏離基準格網_度": (
@@ -2614,9 +2682,14 @@ def _build_one(
         ),
         # ── ⑥ 鄰里公園
         "鄰里公園_位置檔位": park_position,
-        "鄰里公園_面積_m2": round(sum(g.area for u, g in assigned if u == "公園"), 1),
+        # ★ `park_use` 而不是字面 "公園"：合併型式下用地名是「公園兼滯洪池」，
+        #   寫死 "公園" 會讓合併候選的公園面積歸零（而三十六點的分子其實含了它）。
+        "鄰里公園_面積_m2": round(
+            sum(g.area for u, g in assigned if u == park_use), 1
+        ),
         "鄰里公園_目標面積_m2": round(park_area, 1),
-        "鄰里公園_塊數": sum(1 for u, _g in assigned if u == "公園"),
+        "鄰里公園_塊數": sum(1 for u, _g in assigned if u == park_use),
+        "鄰里公園_用地名": park_use,
         # ★ 取法與「當時可選的最大塊」都記下來。單塊約束下公園常常只能整塊指派，
         #   而「取第一塊達最小量體的」與「取最大的」差別很大：前者讓三十六點短少
         #   （實測方整基地掉到 7.86%）。只記面積看不出是哪一種取法造成的。
