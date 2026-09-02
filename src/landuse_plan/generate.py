@@ -121,6 +121,26 @@ DEFAULT_SUBSTITUTE_LAND_RATIO = 0.05
 # 主要道路型式。★ 兩者都是「自出入口進入、不貫穿至農業介面側」的實現方式：
 #   單一脊線＝袋狀（本規範不要求二條獨立聯外道路，見判讀規則「聯外道路條數」），
 #   環路＝主要道路自出入口進入後成環，外圈街廓臨環路、內圈容納集中公設。
+# 「分支」的角色前綴。★ 交叉性護欄只認**自主軸分支的次要道路**：
+#   第二處出入口的連接段與隔離道路也編為「次要道路」，但它們不是格網的分支。
+#   用 `tier == "次要道路"` 判會被它們滿足——實測 L 形基地因此放行了一個
+#   只有 2 塊街廓、最大塊 4.61 公頃的退化配置（06R 抓到的同一種無聲退化，
+#   由 06R3 新增的連接段重新製造出來）。
+_RIB_ROLE_PREFIX = "自主軸分支之次要道路"
+
+# 交付的街廓面積上限（倍數，相對街廓目標面積）。超過即淘汰——一塊 4.6 公頃的
+# 「街廓」不是街廓，是還沒劃設的整片土地。★ 門檻與 `test_街廓面積區間必須一併
+# 回報_平均數會藏起未切分的大塊` 的 30,000 ㎡ 對齊（2 × 最大檔位 15,000）。
+_MAX_BLOCK_MULTIPLE = 2.0
+
+
+def _has_rib(axes) -> bool:
+    """路網是否真的有**分支**（不含連接段與隔離道路）。"""
+    return any(
+        a.tier == "次要道路" and a.role.startswith(_RIB_ROLE_PREFIX) for a in axes
+    )
+
+
 ROAD_FORMS: tuple[str, ...] = ("單一脊線", "環路")
 
 # 鄰里公園位置。
@@ -132,6 +152,11 @@ PARK_POSITIONS: tuple[str, ...] = ("鄰既有社區", "中央")
 #     用地多目標使用辦法》§3③，而該款**只允許地下式**（另須開挖 ≤50%、覆土 ≥2 m
 #     且經計畫書敘明）。產線分辨不出地上／地下 → **列人工確認**。
 DETENTION_FORMS: tuple[str, ...] = ("獨立", "與公園合併")
+
+# 路口截角的判定面取哪幾個道路層級。★ 寫成常數並由測試守住，不是散在程式裡的
+# 字面量——服務道路端的小轉角不是路口，用「全部道路面」判定時格網裡幾乎每個
+# 街廓角都算路口（實測 12~20 處，實案只有 5 條）。
+_JUNCTION_TIERS: tuple[str, ...] = ("主要道路", "次要道路")
 
 # 街廓最小臨路長度。低於此值視為「街廓未臨路」（spec 驗收三的退化型態）。
 # ⚠ 工程門檻，非法定門檻。
@@ -1096,7 +1121,12 @@ def _plan_axes_spine(
         ln = clip_line_component(
             LineString([(x, miny - pad), (x, maxy + pad)]), core_w, Point(x, 0.0)
         )
-        if ln is None or ln.length < MIN_FRONTAGE_M:
+        # ★ 分支至少要跨過一個**最小街廓深度**才算分支。
+        #   原門檻是 `MIN_FRONTAGE_M`（8 m）：一條 8 公尺的短樁分支什麼都沒切開，
+        #   卻同時滿足「交叉性」與「有次要道路」兩道護欄。
+        #   實測（L 形基地、正向、15,000 ㎡ 檔）：因此放行了一個只有 **2 塊**街廓、
+        #   最大塊 **46,058 ㎡（4.6 公頃）**、道路率 **4.8%** 的退化配置。
+        if ln is None or ln.length < P.街廓深度下限_m:
             continue
         n_rib += 1
         axes.append(
@@ -1705,17 +1735,32 @@ def _build_one(
     # ★ 實案實測：道路面與臨路段的接觸為 43.5 公尺、**2 段**（19.1 ＋ 24.4）。
     second_axes: list[Axis] = []
     第二出入口 = None
+    # ★ 開不出第二處時**要說出來**：「不成立」與「沒有嘗試」在報表上長得一樣。
+    #   逐個候選位置記下被否決的原因，任一位置成立就清空。
+    第二出入口_否決: list[str] = []
+    if P.出入口處數 < 2:
+        第二出入口_否決.append(f"YAML `出入口處數` 為 {P.出入口處數}，未要求第二處")
+    elif access.line.length <= P.出入口最小間距_m:
+        第二出入口_否決.append(
+            f"臨路段僅 {access.line.length:,.1f} m，容不下 "
+            f"{P.出入口最小間距_m:g} m 的最小間距"
+        )
     if P.出入口處數 >= 2 and access.line.length > P.出入口最小間距_m:
         # 取距主出入口最遠、且仍在臨路段上的位置（間距至少 `出入口最小間距_m`）
         t2 = 1.0 - entry_t if abs(1.0 - 2.0 * entry_t) > 1e-6 else 0.15
         for cand in (t2, 1.0 - entry_t, 0.1, 0.9):
             pt = access.line.interpolate(cand, normalized=True)
             if pt.distance(entry) < P.出入口最小間距_m:
+                第二出入口_否決.append(
+                    f"{cand:.0%} 位置距主出入口僅 {pt.distance(entry):,.1f} m"
+                )
                 continue
             if core.distance(pt) > 0.5:
+                第二出入口_否決.append(f"{cand:.0%} 位置不在可配置範圍邊上")
                 continue
             iw = inward_normal_math_deg(site_geom, pt)
             if iw is None:
+                第二出入口_否決.append(f"{cand:.0%} 位置量不到內向法向")
                 continue
             snapped2 = (
                 snap_to_grid(site_geom, pt, iw, grid_base)
@@ -1723,6 +1768,7 @@ def _build_one(
                 else (iw, "")
             )
             if snapped2 is None:
+                第二出入口_否決.append(f"{cand:.0%} 位置吸附不到基準格網")
                 continue
             a2 = snapped2[0]
             r2 = math.radians(a2)
@@ -1734,6 +1780,9 @@ def _build_one(
             )
             seg = clip_line_component(ray, core, pt)
             if seg is None or seg.length < MIN_ENTRANCE_M:
+                第二出入口_否決.append(
+                    f"{cand:.0%} 位置的連接段長度不足 {MIN_ENTRANCE_M:g} m"
+                )
                 continue
             # 只要接到既有路網即可，不必貫穿：取到**首次觸及**已規劃路網的距離。
             #
@@ -1761,9 +1810,21 @@ def _build_one(
                 )
             )
             第二出入口 = (cand, pt)
+            第二出入口_否決 = []
             break
 
-    if iso_axes or second_axes:
+    if not (iso_axes or second_axes):
+        plan = AxisPlan(
+            axes=plan.axes,
+            orientations=plan.orientations,
+            detail={
+                **plan.detail,
+                "隔離道路條數": 0,
+                "第二處出入口": None,
+                "第二處出入口_未成立原因": 第二出入口_否決 or ["未記錄"],
+            },
+        )
+    else:
         plan = AxisPlan(
             axes=tuple(plan.axes) + tuple(iso_axes) + tuple(second_axes),
             orientations=plan.orientations,
@@ -1774,6 +1835,9 @@ def _build_one(
                     {"臨路段位置": round(第二出入口[0], 4),
                      "座標": [round(第二出入口[1].x, 2), round(第二出入口[1].y, 2)]}
                     if 第二出入口 is not None else None
+                ),
+                "第二處出入口_未成立原因": (
+                    None if 第二出入口 is not None else 第二出入口_否決
                 ),
             },
         )
@@ -1787,7 +1851,7 @@ def _build_one(
         #   太大導致排不出分支）。診斷指錯方向跟沒有診斷一樣糟。
         # 剪枝後可能連分支都不剩，orientations 要照**剪枝後**的軸線重算，
         # 否則會拿「原本有分支」去否定「路網無交叉」這個正確的診斷。
-        orientations = 1 + (1 if any(a.tier == "次要道路" for a in axes) else 0)
+        orientations = 1 + (1 if _has_rib(axes) else 0)
         if orientations <= 1:
             return (
                 f"路網無交叉（{net.parts} 條同向道路互不相接）：可配置範圍在主軸垂向的"
@@ -1800,7 +1864,7 @@ def _build_one(
         )
     if net.primary_parts > 1:
         return f"主要道路不連續（自身分成 {net.primary_parts} 塊）：主軸被可配置範圍切斷"
-    if not any(a.tier == "次要道路" for a in axes):
+    if not _has_rib(axes):
         # ★ 這一條是實測抓到的**無聲退化**：連通性檢查（`net.parts == 1`）對「只剩
         #   一條主軸」完全成立——一條路當然只有一塊。於是一個只有主軸、把 7.5 公頃
         #   切成兩塊各 3.58 公頃「街廓」的配置**通過了所有防線**，道路率 4.61%、
@@ -1852,7 +1916,7 @@ def _build_one(
             [
                 a.line.buffer(a.width_m / 2.0)
                 for a in axes
-                if a.tier in ("主要道路", "次要道路")
+                if a.tier in _JUNCTION_TIERS
             ]
             or [Polygon()]
         )
@@ -2026,8 +2090,21 @@ def _build_one(
     det_residual = inrange_ratio * site_area - public_now - park_actual
     det_area = max(det_residual, det_min)
 
-    # 合併時滯洪已含在上面那一塊裡，不再另配一宗。
-    det_placements = () if merged else (("滯洪池", det_area, d_det),)
+    # 合併時滯洪已含在上面那一塊裡；**但整塊指派可能只拿到比目標小的街廓**，
+    # 那時殘額必須另配一宗獨立滯洪，否則公設會安靜地短少。
+    #
+    # ★ 實測（L 形基地，`滯洪與公園合併`）：目標 10,956 ㎡ 的合併塊只指派到
+    #   5,995 ㎡，短少 4,961 ㎡ ＝ 基地的 5.9%，公設實際比例 **0.2798**
+    #   對目標 0.3550——三個比例照樣印得出來，只有「公園兼滯洪池須人工確認
+    #   地下式」那條註記在旁邊，看不出公設短少。
+    #   獨立型式有 `det_residual` 依**實得**公園面積重算的機制（06R 修過一次），
+    #   合併型式當時漏了同一件事。
+    if merged:
+        det_placements = (
+            (("滯洪池", det_residual, d_det),) if det_residual > _AREA_EPS else ()
+        )
+    else:
+        det_placements = (("滯洪池", det_area, d_det),)
     for use, want, d in det_placements:
         if want <= _AREA_EPS:
             continue
@@ -2149,6 +2226,32 @@ def _build_one(
     for g in frag_parts:
         parcels.append(Parcel(use=frag_use, geom=g, area_m2=g.area))
     parcels.append(Parcel(use="道路用地", geom=road_final, area_m2=road_final.area))
+
+    # ── ② 驗算：可建築分區**毗鄰農業介面的長度**（原則檔②的不變式）
+    #
+    # ★ 量的是**長度**，不是距離。用 `distance(...) > 0` 判會被義務側兩端的
+    #   端點接觸誤判成「毗鄰」——綠帶的起訖點正好落在義務側的端點上，
+    #   南邊那塊住宅區只在**一個點**上碰到義務側，`distance` 是 0.0，
+    #   而毗鄰長度是 0.0 m。條文管的是「介面」，介面是有長度的東西。
+    # ★ 也不用 `road_probe` 的侵蝕—外脹：那是為了量道路面的臨路長度而設；
+    #   這裡兩個幾何都是實體用地，直接對義務側外脹一個薄殼取交集即可。
+    #   薄殼 5 公分：端點接觸量到 ~0.1 m，真毗鄰量到數十公尺，兩者差三個量級。
+    _ob = unary_union(
+        [f.boundary for f in (reading.greenbelt_frontages if reading else ())
+         if f.boundary is not None and not f.boundary.is_empty]
+    ) if reading is not None and reading.greenbelt_frontages else None
+    毗鄰農業介面 = {}
+    if _ob is not None and not _ob.is_empty:
+        殼 = _ob.buffer(0.05)
+        for use in sorted({pc.use for pc in parcels}):
+            L = 0.0
+            for pc in parcels:
+                if pc.use != use:
+                    continue
+                for g in parts_of(pc.geom):
+                    L += 殼.intersection(g.exterior).length
+            if L > 0.2:
+                毗鄰農業介面[use] = round(L, 1)
 
     # ── ③ 驗算：道路方位**實際**落在哪，不是只宣告。
     #
@@ -2272,6 +2375,24 @@ def _build_one(
     grid_areas = sorted(round(b.area, 1) for b in kept)
     block_areas = sorted(round(b.area, 1) for b in buildable)
 
+    # ★ **未被切分的大塊必須淘汰，不是回報了就算。**
+    #
+    #   平均數會把它藏起來：實測交付過最大 51,243 ㎡（5.1 公頃）的「街廓」，
+    #   而平均值 1.36 公頃看起來還在合理區間裡。06R2 起 `街廓面積區間_m2` 已一併
+    #   回報，但**回報不等於擋掉**——判準是「街廓」，一塊 4.6 公頃的地不是街廓，
+    #   它是還沒劃設的整片土地。
+    #   門檻取 2×街廓目標面積：格網的邊格本來就會比目標小或略大，
+    #   超過兩倍就不是「邊格」而是「沒切」。
+    if grid_areas[-1] > _MAX_BLOCK_MULTIPLE * block_area + _AREA_EPS:
+        return (
+            f"有未被切分的大塊（最大街廓 {grid_areas[-1]:,.0f} ㎡ ＞ "
+            f"{_MAX_BLOCK_MULTIPLE:g}×街廓目標面積 {block_area:,.0f} ㎡）："
+            f"共 {len(grid_areas)} 塊、平均 "
+            f"{sum(grid_areas) / len(grid_areas):,.0f} ㎡——"
+            "**該調的是街廓目標面積檔位（改小可排出更多分支）或出入口位置**，"
+            "不是基地界線。★ 平均值看不出這件事，不要只看平均"
+        )
+
     params: dict = {
         "生成器版本": GENERATOR_VERSION,
         "判讀來源": (
@@ -2305,9 +2426,15 @@ def _build_one(
         ),
         "路口截角_m": P.路口截角_m,
         "路口截角_處數": chamfered,
+        # ★ 判定面的**中間量**寫進 params 再讓測試釘它：
+        #   「只取主／次要道路」與「取全部道路面」兩個實作在處數上差 3~4 倍，
+        #   但任何處數門檻都會同時放過或同時擋住某些基地——兩個實作之間沒有
+        #   門檻空間時不要調門檻，改去釘機制（CLAUDE.md 五之一）。
+        "路口截角_判定面取層級": list(_JUNCTION_TIERS),
         "路口截角_面積_m2": round(sum(g.area for g in chamfer_cuts), 2),
         "路口截角_依據": (
             f"路口切 {P.路口截角_m:g} 公尺截角（實案 5 條，長度 5.00~5.06 公尺）。"
+            "判定面只取**主要／次要道路**（服務道路端的小轉角不是路口）。"
             "判定為路口的角＝該頂點的**兩條**相鄰邊都貼著道路面"
             "（只看頂點貼不貼道路會把整條沿街邊界削成鋸齒）。"
             "切下的三角形一律回傳，收尾時落進道路用地——面積閉合不得放寬。"
@@ -2405,6 +2532,20 @@ def _build_one(
         "隔離綠帶_零件數": len(gb.parts),
         "隔離綠帶_最小實測內向寬度_m": gb.min_inward_width_m,
         "隔離綠帶_未覆蓋抽樣點": f"{gb.uncovered_samples}/{gb.total_samples}",
+        # ★ 原則檔②的不變式：可建築分區毗鄰農業介面的長度須為 0。
+        #   實案農業介面內側為 綠地 57%／道路 26%／公園 15%／**住宅區 0%**。
+        "毗鄰農業介面_各用地長度_m": 毗鄰農業介面,
+        "毗鄰農業介面_可建築分區長度_m": round(
+            毗鄰農業介面.get(target_zone, 0.0), 1
+        ),
+        "毗鄰農業介面_量測定義": (
+            "量**長度**不是距離：對義務側邊界外脹 5 公分取薄殼，"
+            "與各用地外環取交集後量長度。"
+            "★ 用 `distance > 0` 判會被義務側**端點**的接觸誤判成毗鄰——"
+            "綠帶的起訖點正好落在義務側端點上，隔壁那塊住宅區只在一個點上"
+            "碰到義務側，距離是 0.0 而毗鄰長度是 0.0 m。條文管的是介面，"
+            "介面是有長度的東西。"
+        ),
         "隔離綠帶_依據": gb.basis,
         # ── ④ 滯洪
         "滯洪型式": detention_form,
