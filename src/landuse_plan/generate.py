@@ -2041,11 +2041,25 @@ def _build_one(
     park_geom: BaseGeometry | None = None
     park_pick = "切塊"
     park_pick_max = None
+    # ★ **排序向量與取塊向量是兩件事。**
+    #
+    #   `Direction.vector == (0, 0)` 的語意是「靠基地重心」——那是**排序**用的
+    #   （`rank_blocks` 對零向量走「離重心越近越優先」）。但 `cut_piece` 是
+    #   「沿 direction 的遠端切一塊」，零向量沒有遠端可言，三種取法全部退化，
+    #   一律回 None → **每次都走整塊指派**。
+    #   實測（L 形基地、`滯洪與公園合併`，區位置中）：目標 10,956 ㎡ 的合併塊
+    #   被整塊指派到一塊 3 公頃的街廓上，公設實際比例衝到 **0.5507**（目標 0.3550）——
+    #   而「超額」在 params 裡只是一個數字，沒有任何錯誤。
+    #   置中偏好用排序表達即可；切的方向改取基準格網方向。
+    _cut_vec = d.vector
+    if abs(_cut_vec[0]) < 1e-12 and abs(_cut_vec[1]) < 1e-12:
+        _r = math.radians(grid_base)
+        _cut_vec = (math.cos(_r), math.sin(_r))
     for blk in ranked[:_MAX_CUT_ATTEMPTS]:
         if blk.area <= park_area + _AREA_EPS:
             continue
         cut = cut_piece(
-            blk, d.vector, park_area,
+            blk, _cut_vec, park_area,
             min_width_m=min_width, min_area_m2=min_area, accept=road_frontage_ok,
         )
         if cut is None:
