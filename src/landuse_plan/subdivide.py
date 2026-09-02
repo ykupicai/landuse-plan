@@ -199,6 +199,158 @@ def bearings_of(geom: BaseGeometry) -> list[tuple[float, float]]:
     return out
 
 
+def mod90_diff(a_deg: float, b_deg: float) -> float:
+    """兩個方位在 **mod 90** 下的距離（度），值域 `[0, 45]`。
+
+    ★ 正交格網的四個方向都算對位，且 88° 與 2° 在 mod 90 下只差 4°——
+      忘了繞回會讓主導方向的統計在 0/90 邊界上斷開。
+    """
+    d = abs(a_deg - b_deg) % 90.0
+    return min(d, 90.0 - d)
+
+
+def _mod90_weighted_mean(items: list[tuple[float, float]]) -> float:
+    """mod 90 上的長度加權**圓平均**（度）。
+
+    ★ 不能用算術平均：mod 90 是圓，88° 與 2° 的算術平均是 45°（正好差最遠的地方）。
+      同 ticket 04b 的教訓（方位不可用法向算術平均，跨 0/360 的扇形會算到扇形外）。
+      作法：把角度乘 4 映到整圓、平均單位向量、再除回來。
+    """
+    sx = sum(L * math.cos(math.radians(b * 4.0)) for L, b in items)
+    sy = sum(L * math.sin(math.radians(b * 4.0)) for L, b in items)
+    if abs(sx) < 1e-12 and abs(sy) < 1e-12:
+        return round(items[0][1], 4) if items else 0.0
+    return round((math.degrees(math.atan2(sy, sx)) / 4.0) % 90.0, 4)
+
+
+def dominant_boundary_bearing(
+    site_geom: BaseGeometry,
+    *,
+    window_deg: float = 5.0,
+    step_deg: float = 0.5,
+    min_edge_m: float = 5.0,
+) -> tuple[float, dict]:
+    """基地邊界的**主導方向**（mod 90，度）：長度加權下權重最大的方位群。
+
+    回 `(主導方向, 明細)`。取 mod 90 是因為**平行與垂直都算對位**——一個正交格網
+    對到 6° 的邊界，等於同時對到 6° 與 96° 兩群邊。
+
+    ★ 為什麼是這個量，而不是「正東西南北」或「逐段貼最近的界線」：
+      使用者通過審議的實案（善化圳西段）實測，道路面邊界（≥5 m 之邊、長度加權）
+      對三種基準的加權平均偏差為——
+
+      | 基準 | 加權平均偏差 | ≤5° | >30° |
+      |---|---|---|---|
+      | **主導邊界方向** | **4.61°** | **74.6%** | 3.2% |
+      | 最近的基地邊界段 | 8.03° | 67.2% | **15.8%** |
+      | 正東西南北 | 8.30° | 28.5% | 2.3% |
+
+      「逐段貼最近界線」看起來最貼，實際上 15.8% 的邊偏離 >30°——它會跟著每一段
+      小折線轉向，格網因此扭曲。**單一主導方向才是規劃者畫的東西。**
+
+    ★ 善化的主導邊界方向偏離正向僅約 6°，所以使用者當時說「道路希望為正東西南北
+      向」——那是**對同一件事的近似描述**。追問後定案為「方位容差要看基地形狀，
+      我審議通過的道路多與基地邊界平行」（2026-09-02）。硬性正向在主導邊界偏離較大
+      的基地上會全是楔形，ticket 06R2 的 `正向` 預設據此汰換。
+
+    ★★ **用滑動視窗，不用固定分箱。** 固定分箱會把主導群切在箱界上：善化案以 2°
+      固定分箱時最大箱是 68~70°（275 m），而真正的主導群在 80~90°（578 m）被切成
+      五個箱，每箱都輸。實測後果——對 68~70° 那個「主導方向」對位，邊界加權偏差
+      **17.42°，比對正向的 13.48° 還差**。滑動視窗（±5°、每 0.5° 掃一次）取到
+      84.4°，加權偏差降到 **11.87°**，而 84.4° ≡ −5.6°（mod 90），
+      與原則檔記載的「6°」是**同一個正交格網**。
+
+    ★ `min_edge_m`：短邊（截角、街角小段）方向散亂，納入會把主導方向拉偏。
+      5 公尺與實案量測的取樣門檻一致。
+    """
+    segs = [(L, b % 90.0) for L, b in bearings_of(site_geom) if L >= min_edge_m]
+    if not segs:
+        # 全部邊都短於門檻：不猜方向，退回 0°（正向）並留痕。
+        return 0.0, {
+            "主導邊界方向_度": 0.0,
+            "★退回": f"所有邊界段都短於 {min_edge_m:g} m，無從判定主導方向，退回正向 0°",
+            "取樣邊數": 0,
+            "量測定義": "滑動視窗取權重最大群（本次無可用取樣邊）",
+        }
+    total = sum(L for L, _ in segs)
+    n = max(1, int(round(90.0 / step_deg)))
+    best: tuple[float, float] | None = None  # (權重, 視窗中心)
+    weights: list[tuple[float, float]] = []
+    for i in range(n):
+        c = i * step_deg
+        w = sum(L for L, b in segs if mod90_diff(b, c) <= window_deg)
+        weights.append((w, c))
+        if best is None or (round(w, 6), -c) > (round(best[0], 6), -best[1]):
+            best = (w, c)
+    assert best is not None
+    群 = [(L, b) for L, b in segs if mod90_diff(b, best[1]) <= window_deg]
+    主 = _mod90_weighted_mean(群)
+
+    # 次要群：與主導群相隔超過 2 個視窗寬的最大視窗
+    次 = None
+    for w, c in sorted(weights, key=lambda t: (-round(t[0], 6), t[1])):
+        if w <= 0:
+            break
+        if mod90_diff(c, 主) >= 2.0 * window_deg:
+            群2 = [(L, b) for L, b in segs if mod90_diff(b, c) <= window_deg]
+            次 = (_mod90_weighted_mean(群2), round(w, 1), round(w / total, 4))
+            break
+
+    detail = {
+        "主導邊界方向_度": 主,
+        "主導群長度_m": round(best[0], 1),
+        "主導群佔取樣邊長": round(best[0] / total, 4) if total else None,
+        "取樣邊總長_m": round(total, 1),
+        "取樣邊數": len(segs),
+        "視窗半寬_度": window_deg,
+        "掃描步長_度": step_deg,
+        "最短取樣邊_m": min_edge_m,
+        "偏離正向_度": round(deviation_from_cardinal(主), 4),
+        "量測定義": (
+            "邊界段方位取 mod 90（平行與垂直都算對位）、長度加權，以 ±"
+            f"{window_deg:g}° 滑動視窗每 {step_deg:g}° 掃一次取權重最大群，"
+            "群內取 mod 90 的圓平均。"
+            "★ 刻意不用固定分箱：固定分箱會把主導群切在箱界上（善化案 2° 分箱取到"
+            "68~70°，對位後加權偏差 17.42°，比對正向的 13.48° 還差）。"
+        ),
+    }
+    if 次 is not None:
+        detail["次要群"] = {"方向_度": 次[0], "長度_m": 次[1], "佔取樣邊長": 次[2]}
+        detail["★次級格網"] = (
+            f"另有一群邊界走向 {次[0]:.1f}°（{次[1]:,.0f} m，佔 {次[2]:.1%}）。"
+            "實案（善化）確有一組次級格網貼該群（394 m），"
+            "**本產線尚未實作次級格網**——全區單一主導方向。見 PROJECT_STATUS 已知缺口。"
+        )
+    return 主, detail
+
+
+def deviation_from(bearing_deg: float, base_deg: float) -> float:
+    """方位角相對**任意基準格網**的偏差（度），值域 `[0, 45]`。
+
+    正交格網的四個方向都算對位，故以 mod 90 折算後取到最近軸的距離。
+    `base_deg=0` 時退化為 `deviation_from_cardinal`。
+    """
+    d = (bearing_deg - base_deg) % 90.0
+    return min(d, 90.0 - d)
+
+
+def grid_share(geom: BaseGeometry, base_deg: float, tol_deg: float) -> tuple[float, float]:
+    """回 `(落在基準格網 ±tol 的長度, 總長度)`——依長度加權。"""
+    segs = bearings_of(geom)
+    total = sum(L for L, _b in segs)
+    within = sum(L for L, b in segs if deviation_from(b, base_deg) <= tol_deg)
+    return within, total
+
+
+def weighted_grid_deviation(geom: BaseGeometry, base_deg: float) -> float | None:
+    """依長度加權的平均偏差（相對基準格網）。空幾何回 None（**不回 0**）。"""
+    segs = bearings_of(geom)
+    total = sum(L for L, _b in segs)
+    if total <= 0:
+        return None
+    return sum(L * deviation_from(b, base_deg) for L, b in segs) / total
+
+
 def deviation_from_cardinal(bearing_deg: float) -> float:
     """方位角偏離最近的正向（0°／90°）多少度。值域 `[0, 45]`。
 
@@ -495,6 +647,11 @@ __all__ = [
     "road_probe",
     "frontage_length",
     "bearings_of",
+    "dominant_boundary_bearing",
+    "mod90_diff",
+    "deviation_from",
+    "grid_share",
+    "weighted_grid_deviation",
     "deviation_from_cardinal",
     "cardinal_share",
     "weighted_cardinal_deviation",

@@ -289,6 +289,27 @@ def plan_case(
             gp["substitute_land_ratio"] = substitute_land_area_m2 / site.area_m2
         gp["building_coverage_pct"] = building_coverage_pct
         gp["floor_area_ratio_pct"] = floor_area_ratio_pct
+        # ★★ 生成目標必須瞄準 **Layer 1／Layer 2 取嚴後的有效門檻**。
+        #
+        #   善化案的 06R2 候選三十六點實得 12.93%——過全國的 10%、
+        #   **12/12 不過 Layer 2 的 15%**。生成器照全國值瞄準時，
+        #   三個比例照樣算得出來、也不會報錯，錯誤會一路走到都委會。
+        #   `evaluate()` 維持純函數、生成器也不載入判準，所以有效門檻在**這裡**
+        #   自取嚴後的 ruleset 取出、以生成參數傳下去。
+        _rs = load_ruleset(plan_area=context.plan_area)
+        for key, rid in (
+            ("effective_park_green_ratio", "park_green_ratio"),
+            ("effective_public_ratio", "public_facility_total_ratio"),
+        ):
+            r = _rs.by_id(rid)
+            if r is not None:
+                th = r.threshold_for(target_zone)
+                if th is not None:
+                    gp[key] = float(th)
+                    state.data.setdefault("生成目標_有效門檻", {})[rid] = {
+                        "門檻": float(th),
+                        "來源": r.門檻來源 or "Layer 1（全國）",
+                    }
         layouts, gen_report = generate_with_report(site, context, gp)
         assumed = layouts[0].params["代用地比例_假設"] if layouts else None
         if assumed and substitute_land_area_m2 <= 0:

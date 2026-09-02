@@ -45,7 +45,10 @@ LEGAL_GREENBELT_MIN_WIDTH_M = 10.0
 
 # 道路方位基準的合法值。★ `正向` 為使用者 2026-09-01 的專業判斷；
 #   `順基地軸` 是 06R 的行為（主軸沿出入口的內向法向），保留以供切回與對照。
-ROAD_ORIENTATIONS: tuple[str, ...] = ("正向", "順基地軸")
+# ★ 2026-09-02 使用者定案：預設為**主導邊界**。`正向` 由 06R2 的預設降為選項
+#   （善化的主導邊界偏離正向僅約 4.5~6°，「正東西南北向」是對同一件事的近似描述；
+#   硬性正向在主導邊界偏離較大的基地上會全是楔形）。
+ROAD_ORIENTATIONS: tuple[str, ...] = ("主導邊界", "正向", "順基地軸")
 
 # 方位名 → 單位向量。「中」為特例：以離基地重心最近者為優先。
 _COMPASS: dict[str, tuple[float, float]] = {
@@ -104,6 +107,11 @@ class PlacementParams:
     滯洪偏離臨路段側門檻_m: float
     道路方位基準: str
     正向容差_度: float
+    道路對位邊界容差_度: float
+    道路層級寬度上限_m: float
+    路口截角_m: float
+    出入口處數: int
+    出入口最小間距_m: float
     綠帶收邊排平行容差_度: float
     綠帶收邊排深度階梯: tuple[float, ...]
     綠帶收邊排最大佔可配置範圍比: float
@@ -223,6 +231,8 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         "街廓目標面積_m2", "街廓深度上下限_m", "出入口位置檔位",
         "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例",
         "滯洪偏離臨路段側門檻_m", "道路方位基準", "正向容差_度",
+        "道路對位邊界容差_度", "道路層級寬度上限_m", "路口截角_m",
+        "出入口處數", "出入口最小間距_m",
         "綠帶收邊排平行容差_度", "綠帶收邊排深度階梯",
         "綠帶收邊排最大佔可配置範圍比", "公設目標比例",
         "公園綠地目標比例", "餘裕", "道路率合理區間",
@@ -247,6 +257,15 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         raise StrategyError(
             f"道路層級寬度_m 缺 {missing}；必須齊備 {list(TIER_ORDER)}。"
             "缺一層等於那個層級不存在，而「道路層級真的形成」是本票的驗收條件。"
+        )
+    上限 = float(q["道路層級寬度上限_m"])
+    寬的 = {k: v for k, v in tiers.items() if v > 上限}
+    if 寬的:
+        raise StrategyError(
+            f"道路層級寬度 {寬的} 超過上限 {上限:g} 公尺。"
+            "★ 通過審議之實案侵蝕法實測 **≥20 公尺佔 0.0%** —— 那一級不存在於已通過"
+            "審議的配置。調寬它會讓交付的配置偏離已核准的量級，"
+            "而三個比例照樣算得出來、Gate 也不會紅（無聲錯誤）。"
         )
     if not (tiers["主要道路"] > tiers["次要道路"] >= tiers["服務道路"]):
         raise StrategyError(
@@ -298,6 +317,11 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         滯洪偏離臨路段側門檻_m=float(q["滯洪偏離臨路段側門檻_m"]),
         道路方位基準=str(q["道路方位基準"]),
         正向容差_度=float(q["正向容差_度"]),
+        道路對位邊界容差_度=float(q["道路對位邊界容差_度"]),
+        道路層級寬度上限_m=float(q["道路層級寬度上限_m"]),
+        路口截角_m=float(q["路口截角_m"]),
+        出入口處數=int(q["出入口處數"]),
+        出入口最小間距_m=float(q["出入口最小間距_m"]),
         綠帶收邊排平行容差_度=float(q["綠帶收邊排平行容差_度"]),
         綠帶收邊排深度階梯=tuple(float(x) for x in q["綠帶收邊排深度階梯"]),
         綠帶收邊排最大佔可配置範圍比=float(q["綠帶收邊排最大佔可配置範圍比"]),
