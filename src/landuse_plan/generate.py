@@ -2751,6 +2751,13 @@ def _build_one(
             {"層級": a.tier, "寬度_m": a.width_m, "角色": a.role, "長度_m": round(a.line.length, 1)}
             for a in axes
         ],
+        # 中心線幾何（裁到基地內），供 DXF 的「道路中心線」圖層使用。
+        "道路軸線_幾何": [
+            {"層級": a.tier, "寬度_m": a.width_m, "wkt": g.wkt}
+            for a in axes
+            for g in [a.line.intersection(site_geom)]
+            if not g.is_empty and g.length > 1.0
+        ],
         "捨棄不連通軸線數": len(dropped_axes),
         "捨棄不連通軸線": [a.role for a in dropped_axes],
         "路網幾何細節": plan.detail,
