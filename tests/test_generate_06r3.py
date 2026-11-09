@@ -210,7 +210,7 @@ def test_偏斜基地的路網對位主導邊界_而不是正向():
     ★ 只斷言「對主導邊界的對位率高」是不夠的：正向實作在方整基地上同樣是 100%。
       這裡要求**同一批候選**對主導邊界明顯優於對正向。
     """
-    for deg in (19.0, 31.0):
+    for deg in (19.0, 31.0, 37.0):
         _site, _ctx, lays = _swept(deg)
         assert lays, deg
         基準 = lays[0].params["基準格網方位_度"]
@@ -223,6 +223,34 @@ def test_偏斜基地的路網對位主導邊界_而不是正向():
             # ★ 對照：同一批軸線對正向的偏差應接近 deg（19°／31°）。
             #   若實作偷偷走回正向，這一行會紅。
             assert p["主軸偏離正向_度"] > 5.0, (deg, p["主軸偏離正向_度"])
+
+
+def test_不規則偏斜基地的座向對位主導邊界且屬常態():
+    """★ 協調者要求座向測資至少含一塊**不規則**基地（方整基地上主導邊界 ≡ 正向）。
+
+    梯形（一邊斜 ~5°、一邊斜 ~9°）整體再轉 23°：主導邊界方向不是任何一條邊的
+    方向的簡單平均，也不是正向。斷言主軸對位主導邊界、距正向 >10°（故「屬常態」
+    是由「距主導邊界」那一支成立，不是由正向那一支）。
+    """
+    from shapely.affinity import rotate as _rot
+    from landuse_plan.seams import Site
+
+    x0, y0 = 190000.0, 2540000.0
+    g = Polygon([(x0, y0), (x0 + 330, y0), (x0 + 305, y0 + 250), (x0 + 30, y0 + 270)])
+    g = _rot(g, 23.0, origin="centroid")
+    site = Site(geom=g, area_m2=g.area, source="不規則梯形 轉 23°")
+    主, _det = dominant_boundary_bearing(g)
+    assert deviation_from_cardinal(主) > 10.0, 主
+    ctx = ctx_for(site)
+    lays = generate(site, ctx, dict(GEN_PARAMS, effective_park_green_ratio=_TH))
+    assert lays
+    for lay in lays:
+        p = lay.params
+        assert mod90_diff(p["基準格網方位_度"], 主) < 0.01
+        assert p["座向_距主導邊界_度"] < 0.5, p["座向_距主導邊界_度"]
+        assert p["座向_距正向_度"] > 10.0
+        assert p["座向_屬常態"] is True
+        assert p["主次要道路_對位基準格網佔長度比"] == pytest.approx(1.0, abs=1e-6)
 
 
 # ══════════════════════════════════════════════ 二、隔離手段：綠地／道路由有效門檻牽引
@@ -338,8 +366,46 @@ def test_公園單塊放不下時由滯洪殘額移撥綠地_三十四點不變(
             l.params["公設目標比例_範圍內"], abs=0.002
         ), l.layout_id
         assert "移撥" in l.params["綠地補足_依據"]
+    # ★ 移撥受「滯洪量體 ≥ 最小量體」封頂，故這組壓力測資（較小的 06R2 檔位）上
+    #   仍有候選低於 15%（實測 6/18、皆 14.93%）。不用比例門檻放水，改釘**機制**：
+    #   低於有效門檻者，必須是「移撥已用到滯洪下限」或「切不出綠地而未移撥（留原因）」。
     低 = [l for l in lays if l.params["公園綠地廣場兒童遊樂場比例"] < _TH - 1e-9]
-    assert len(低) / len(lays) <= 0.25, (len(低), len(lays))
+    assert len(低) < len(lays)
+    for l in 低:
+        p = l.params
+        到底 = abs(p["滯洪量體_合計_m2"] - p["滯洪量體_下限_m2"]) <= 1.0
+        未移撥 = p["綠地補足_m2"] == 0 and "未移撥" in p["綠地補足_依據"]
+        assert 到底 or 未移撥, (l.layout_id, p["滯洪量體_合計_m2"], p["綠地補足_依據"])
+        assert "低於有效門檻本身" in p["⚠公園綠地未達三十六點生成目標"]
+
+
+def test_移撥綠地後滯洪量體不得低於最小量體_含合併塊內份額():
+    """★ 協調者 2026-11-09 要求：挪出來的綠地不得讓滯洪量體低於合理下限而無聲通過。
+
+    滯洪**量體**＝獨立滯洪池 ＋ 合併塊（公園兼滯洪池）內的滯洪份額。合併塊被整塊
+    指派到較小街廓時，塊內份額可能不足；那時補配的獨立滯洪不得再被移撥光。
+    斷言：①兩種型式都有樣本走進移撥分支；②每個候選量體 ≥ 下限且無低於下限警示；
+    ③量體欄位與用地面積一致（不是只信 params）。
+    """
+    site = mk_site(300.0, 300.0)
+    ctx = ctx_for(site, **LARGE_AG)
+    lays = generate(site, ctx, dict(GEN_PARAMS, effective_park_green_ratio=_TH,
+                                    block_areas_m2=[7000.0, 11000.0]))
+    型式 = {l.params["滯洪型式"] for l in lays if l.params["綠地補足_m2"] > 0}
+    assert 型式 == {"獨立", "與公園合併"}, f"兩種型式都要走進移撥分支：{型式}"
+    for l in lays:
+        p = l.params
+        獨立量 = sum(pc.geom.area for pc in l.parcels if pc.use == "滯洪池")
+        assert p["滯洪量體_合計_m2"] == pytest.approx(獨立量 + p["滯洪量體_合併塊內_m2"], abs=1.0)
+        if p["滯洪型式"] == "獨立":
+            assert p["滯洪量體_合併塊內_m2"] == 0.0
+        assert p["滯洪量體_合計_m2"] >= p["滯洪量體_下限_m2"] - 1.0, (
+            l.layout_id, p["滯洪量體_合計_m2"], p["滯洪量體_下限_m2"], p["綠地補足_m2"]
+        )
+        assert "⚠滯洪量體低於最小量體" not in p, l.layout_id
+        # 合併塊仍全額計入三十六點 ⇒ 地下式前提的人工確認不得因移撥消失
+        if p["滯洪型式"] == "與公園合併":
+            assert "⚠公園兼滯洪池_須人工確認地下式" in p
 
 
 def test_公園綠地分子不含道路與滯洪池():
