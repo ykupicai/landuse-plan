@@ -3122,10 +3122,11 @@ def generate_with_report(
         notes.append(
             "★★ 本次以**宣告的假設出入口**生成（非判讀量得）：輸出不得用於送審。"
         )
-    if road_orientation != "主導邊界":
+    # ★ 與 YAML 現行值比較，不寫死字面量（params 那條警示 06R3 已修過同一件事）。
+    if road_orientation != P.道路方位基準:
         notes.append(
-            f"★★ 本次道路方位基準為「{road_orientation}」，**不是**使用者 2026-09-02 "
-            "定案的主導邊界方向（使用者專業判斷級）。切回是刻意的對照或除錯用。"
+            f"★★ 本次道路方位基準為「{road_orientation}」，**不是** `公設配置策略.yaml` "
+            f"現行的「{P.道路方位基準}」（使用者專業判斷級）。切回是刻意的對照或除錯用。"
         )
     if eff_pg is None:
         notes.append(
