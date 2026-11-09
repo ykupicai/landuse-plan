@@ -1851,7 +1851,10 @@ def test_配置規則載入且每項都標provenance():
 
 def test_配置參數缺provenance必須硬錯(tmp_path):
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("  街廓目標面積_m2_provenance: 實測歸納", "", 1)
+    # ★ 改拿掉一個**非歸納**參數的 provenance：拿掉歸納參數的 provenance 會先撞到
+    #   「取自歸納檔者 provenance 必須是實測歸納」那條，訊息同樣含 provenance——
+    #   突變檢查實測：把通用護欄改壞仍 GREEN（測到的是另一條護欄）。
+    bad = src.replace("  鄰里公園最小面積_m2_provenance: 設計判斷", "", 1)
     assert bad != src
     p = tmp_path / "缺prov.yaml"
     p.write_text(bad, encoding="utf-8")
@@ -1876,6 +1879,25 @@ def test_道路層級寬度不遞減必須硬錯(tmp_path):
 
 
 def test_道路層級缺一層必須硬錯(tmp_path):
+    """策略檔直接給層級寬度（設計判斷）而缺一層 → 通用護欄硬錯。
+
+    ★ 原本改在歸納檔副本上刪「服務」：那會先在歸納轉換撞到 KeyError（訊息也含「服務」），
+      通用的 TIER_ORDER 護欄從未被走到——突變檢查實測 GREEN。歸納檔那條路徑另由
+      `test_歸納檔層級缺項必須硬錯` 守。
+    """
+    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    bad = src.replace(
+        "  道路層級寬度_m: 取自歸納檔",
+        "  道路層級寬度_m: {主要道路: 15.0, 次要道路: 10.0}", 1,
+    ).replace("  道路層級寬度_m_provenance: 實測歸納", "  道路層級寬度_m_provenance: 設計判斷", 1)
+    assert bad != src
+    p = tmp_path / "缺層.yaml"
+    p.write_text(bad, encoding="utf-8")
+    with pytest.raises(StrategyError, match="服務道路"):
+        load_placement_rules(p)
+
+
+def test_歸納檔層級缺項必須硬錯(tmp_path):
     # ★ 2026-11-09：層級寬度改由臺南歸納檔讀出——缺層改在歸納檔副本上製造。
     import yaml as _yaml
     from landuse_plan.siting import DEFAULT_INDUCED_FILE

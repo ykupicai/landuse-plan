@@ -408,6 +408,23 @@ def test_移撥綠地後滯洪量體不得低於最小量體_含合併塊內份�
             assert "⚠公園兼滯洪池_須人工確認地下式" in p
 
 
+def test_道路率超出合理區間時須說明原因_且確有樣本():
+    """★ 06R 的同名測試用方整測資，現行參數下該測資的道路率**全在區間內**，
+    `else` 分支從未執行（突變「不說明原因」實測 GREEN）。大農業介面測資的道路率
+    實測 10.3~15.7%，有樣本落在區間外。"""
+    P = load_placement_rules().params
+    lo, hi = P.道路率合理區間
+    _s, _c, lays = _swept(0.0)
+    外 = [l for l in lays if not (lo <= l.params["道路率"] <= hi)]
+    assert 外, "測資前提：必須有候選的道路率落在區間外"
+    for l in lays:
+        有 = "道路率超出合理區間" in l.params
+        assert 有 == (l in 外), l.layout_id
+    for l in 外:
+        s = l.params["道路率超出合理區間"]
+        assert "成因" in s and ("改大" in s or "改小" in s), s
+
+
 def test_公園綠地分子不含道路與滯洪池():
     """三十六點最容易抄錯的地方：把三十四點的分子拿來當三十六點的分子。"""
     site, _ctx, lays = _swept(0.0)
@@ -652,6 +669,9 @@ def test_截角查表規則_四捨五入_表列之間_交叉角():
     # 表列之間（16、18 m）：取不大於它的最大表列欄，並標 ⚠
     v, why = T.lookup(18, 10)
     assert v == T.lookup(15, 10)[0] and "⚠" in why, why
+    # ★ 18×10 上 15 欄與 20 欄同為 5 m，分不出「取較小欄」與「取較大欄」（突變實測 GREEN）。
+    #   18×15 才分得出：15×15＝5、20×15＝6。
+    assert T.lookup(18, 15)[0] == 5.0 and T.lookup(20, 15)[0] == 6.0
     # 附註六：交叉角超過 120° 免截（120° 本身仍截）
     assert T.lookup(8, 8, 120.0)[0] == 5.0
     assert T.lookup(8, 8, 120.1)[0] is None
