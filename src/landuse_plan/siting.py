@@ -39,6 +39,141 @@ from .seams import VALID_USES, Context, UnknownUseError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_STRATEGY_FILE = REPO_ROOT / "config" / "rules" / "公設配置策略.yaml"
+# ★ 素地配置的校準來源（臺南全市都計圖歸納，provenance＝實測歸納）。
+#   策略檔中值寫成 `取自歸納檔` 的參數，一律由這份檔案的指定節**當場讀出**，
+#   不在策略檔另抄一份數字——抄兩份就會有一份過期，而過期的那份不會報錯。
+DEFAULT_INDUCED_FILE = REPO_ROOT / "config" / "rules" / "臺南規劃參數_歸納.yaml"
+# 《臺南市建築管理自治條例》附表：道路交叉截角長度（法條級，地方自治條例）。
+DEFAULT_CHAMFER_FILE = REPO_ROOT / "config" / "rules" / "截角附表.yaml"
+
+# 策略檔中表示「本值由歸納檔讀出」的記號。
+INDUCED_MARK = "取自歸納檔"
+
+
+def _first(v) -> float:
+    return float(v[0] if isinstance(v, (list, tuple)) else v)
+
+
+# 策略鍵 → (歸納檔中的節路徑, 轉換)。★ 路徑寫在程式裡、也必須寫在策略檔的
+#   `<鍵>_來源節`，兩者不一致即硬錯：任一邊被改，另一邊會立刻知道。
+#   ★ 層級名對照：本產線基地內的「主要道路」（自出入口進入的主軸）對應歸納檔的
+#     **次要道路**（15~20 m）；歸納檔的「主要道路」（25~40 m）是基地外既有幹道，
+#     素地基地內不新設。名稱不同、對象相同，寫在這裡不是只寫在註解裡。
+INDUCED_KEYS: dict[str, tuple[str, Any]] = {
+    "街廓目標面積_m2": (
+        "街廓尺度.生成目標.面積ha",
+        lambda v: [float(v["典型"]) * 1e4, float(v["上限"]) * 1e4],
+    ),
+    "街廓深度上下限_m": (
+        "街廓尺度.生成目標.深度m",
+        lambda v: [float(v["下限"]), float(v["上限"])],
+    ),
+    "街廓深寬比區間": (
+        "街廓尺度.生成目標.深寬比",
+        lambda v: [float(v["下限"]), float(v["上限"])],
+    ),
+    "道路率合理區間": (
+        "道路層級.生成規則.道路面積占比目標",
+        lambda v: [float(v["下限"]), float(v["上限"])],
+    ),
+    "道路層級寬度_m": (
+        "道路層級.生成規則.基地內部層級",
+        lambda v: {
+            "主要道路": _first(v["次要"]),
+            "次要道路": _first(v["集散"]),
+            "服務道路": _first(v["服務"]),
+        },
+    ),
+    "路寬整數檔_m": (
+        "道路層級.生成規則.路寬只能取整數檔",
+        lambda v: [float(x) for x in v],
+    ),
+}
+
+
+def _dig(d: dict, path: str):
+    cur: Any = d
+    for k in path.split("."):
+        if not isinstance(cur, dict) or k not in cur:
+            raise StrategyError(f"歸納檔缺節 `{path}`（斷在 `{k}`）")
+        cur = cur[k]
+    return cur
+
+
+def load_induced(path: Path | None = None) -> dict:
+    p = Path(path) if path else DEFAULT_INDUCED_FILE
+    if not p.exists():
+        raise StrategyError(f"找不到歸納參數檔：{p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("provenance") != "實測歸納":
+        raise StrategyError(f"{p} 的 provenance 必須是「實測歸納」")
+    return raw
+
+
+@dataclass(frozen=True)
+class ChamferTable:
+    """《臺南市建築管理自治條例》附表：路寬 × 路寬 → 截角（等腰三角形腰長）。
+
+    查表規則（附註原文）：二、路寬非整數者四捨五入；五、切角為等腰三角形；
+    六、交叉角度超過 120° 者無須截角。
+
+    ★ 路寬落在表列兩欄之間（例如 16、18 m；表列 15 之後直接是 20）：取**不大於**
+      該路寬的最大表列欄。附表未寫明此情形，這是本產線的**讀法**，
+      `lookup()` 回傳時一併回報 `讀法` 欄，交付物上看得見。
+    """
+
+    widths: tuple[int, ...]
+    rows: dict[int, tuple[int, ...]]
+    max_angle_deg: float
+    source: str
+
+    @staticmethod
+    def _round_half_up(x: float) -> int:
+        return int(math.floor(float(x) + 0.5))
+
+    def _col(self, w: float) -> tuple[int | None, str]:
+        r = self._round_half_up(w)
+        if r < self.widths[0]:
+            return None, f"路寬 {w:g} m 小於附表最小欄 {self.widths[0]} m，附表不適用"
+        fit = max(x for x in self.widths if x <= r)
+        how = "表列" if fit == r else f"⚠ {r} m 不在表列，取不大於它的最大表列欄 {fit} m"
+        return fit, how
+
+    def lookup(self, w1: float, w2: float, angle_deg: float = 90.0) -> tuple[float | None, str]:
+        if angle_deg > self.max_angle_deg:
+            return None, f"交叉角 {angle_deg:.1f}° > {self.max_angle_deg:g}°，依附註六無須截角"
+        a, ha = self._col(w1)
+        b, hb = self._col(w2)
+        if a is None or b is None:
+            return None, ha if a is None else hb
+        v = self.rows[a][self.widths.index(b)]
+        return float(v), f"{a}×{b}→{v} m（{ha}；{hb}）"
+
+
+def load_chamfer_table(path: Path | None = None) -> ChamferTable:
+    p = Path(path) if path else DEFAULT_CHAMFER_FILE
+    if not p.exists():
+        raise StrategyError(f"找不到截角附表：{p}")
+    raw = yaml.safe_load(p.read_text(encoding="utf-8"))
+    ws = tuple(int(x) for x in raw["路寬欄"])
+    rows = {int(k): tuple(int(x) for x in v) for k, v in raw["截角長度"].items()}
+    if list(ws) != sorted(ws) or sorted(rows) != list(ws):
+        raise StrategyError("截角附表的列鍵必須與 `路寬欄` 相同且遞增")
+    for k, v in rows.items():
+        if len(v) != len(ws):
+            raise StrategyError(f"截角附表第 {k} 列有 {len(v)} 欄，應為 {len(ws)}")
+    # ★ 附表依其性質必須對稱（A 路 × B 路 ＝ B 路 × A 路）。不對稱代表轉錄錯誤，
+    #   而查表結果會隨「哪條路先列」而變——硬錯，不得默默取其中一邊。
+    asym = [
+        (a, b) for a in ws for b in ws
+        if rows[a][ws.index(b)] != rows[b][ws.index(a)]
+    ]
+    if asym:
+        raise StrategyError(f"截角附表不對稱（轉錄錯誤？）：{asym[:6]}")
+    note = str(raw.get("附註", {}).get("六", ""))
+    if "一百二十" not in note:
+        raise StrategyError("截角附表附註六（交叉角超過 120° 免截）缺漏")
+    return ChamferTable(widths=ws, rows=rows, max_angle_deg=120.0, source=str(p.name))
 
 # 二十六點的法定下限。YAML 給的隔離綠帶寬度低於此值即硬錯。
 LEGAL_GREENBELT_MIN_WIDTH_M = 10.0
@@ -108,8 +243,10 @@ class PlacementParams:
     道路方位基準: str
     正向容差_度: float
     道路對位邊界容差_度: float
-    道路層級寬度上限_m: float
-    路口截角_m: float
+    路寬整數檔_m: tuple[float, ...]
+    街廓深寬比區間: tuple[float, float]
+    截角表: "ChamferTable"
+    歸納來源: dict[str, str]
     出入口處數: int
     出入口最小間距_m: float
     綠帶收邊排平行容差_度: float
@@ -170,7 +307,12 @@ def _require_provenance(d: dict, key: str, where: str) -> str:
     return str(v)
 
 
-def load_placement_rules(path: Path | None = None) -> PlacementRules:
+def load_placement_rules(
+    path: Path | None = None,
+    *,
+    induced_path: Path | None = None,
+    chamfer_path: Path | None = None,
+) -> PlacementRules:
     p = Path(path) if path else DEFAULT_STRATEGY_FILE
     if not p.exists():
         raise StrategyError(f"找不到配置規則：{p}")
@@ -231,7 +373,7 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         "街廓目標面積_m2", "街廓深度上下限_m", "出入口位置檔位",
         "鄰里公園最小面積_m2", "滯洪設施最小佔基地比例",
         "滯洪偏離臨路段側門檻_m", "道路方位基準", "正向容差_度",
-        "道路對位邊界容差_度", "道路層級寬度上限_m", "路口截角_m",
+        "道路對位邊界容差_度", "路寬整數檔_m", "街廓深寬比區間",
         "出入口處數", "出入口最小間距_m",
         "綠帶收邊排平行容差_度", "綠帶收邊排深度階梯",
         "綠帶收邊排最大佔可配置範圍比", "公設目標比例",
@@ -239,6 +381,43 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
     ):
         _require(q, key, "配置參數")
         prov[key] = _require_provenance(q, key, "配置參數")
+
+    # ── 取自歸納檔的參數：當場由 臺南規劃參數_歸納.yaml 讀出
+    induced = None
+    歸納來源: dict[str, str] = {}
+    q = dict(q)
+    for key, val in list(q.items()):
+        if val != INDUCED_MARK:
+            continue
+        if key not in INDUCED_KEYS:
+            raise StrategyError(
+                f"`{key}` 標為 `{INDUCED_MARK}`，但載入器不知道它對應歸納檔哪一節。"
+                f"可取自歸納檔的鍵：{sorted(INDUCED_KEYS)}"
+            )
+        節, conv = INDUCED_KEYS[key]
+        宣告節 = q.get(f"{key}_來源節")
+        if 宣告節 != 節:
+            raise StrategyError(
+                f"`{key}_來源節` 為 {宣告節!r}，與載入器的對應 {節!r} 不一致。"
+                "兩邊都要改，不能只改一邊——只改一邊時讀到的是另一個數字，而不會報錯。"
+            )
+        if prov.get(key) != "實測歸納":
+            raise StrategyError(f"`{key}` 取自歸納檔，provenance 必須是「實測歸納」")
+        if induced is None:
+            induced = load_induced(induced_path)
+        try:
+            q[key] = conv(_dig(induced, 節))
+        except (KeyError, TypeError, ValueError, IndexError) as e:
+            raise StrategyError(
+                f"歸納檔 `{節}` 的內容不符 `{key}` 所需格式（缺 {e}）"
+            ) from e
+        歸納來源[key] = f"臺南規劃參數_歸納.yaml § {節}"
+    for key in INDUCED_KEYS:
+        if key in q and q[key] != INDUCED_MARK and prov.get(key) == "實測歸納" and key not in 歸納來源:
+            raise StrategyError(
+                f"`{key}` 標 provenance＝實測歸納，卻在策略檔寫死數值——"
+                f"實測歸納的值必須寫 `{INDUCED_MARK}` 由歸納檔讀出"
+            )
 
     gb_w = float(q["隔離綠帶寬度_m"])
     if gb_w < LEGAL_GREENBELT_MIN_WIDTH_M:
@@ -258,14 +437,18 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
             f"道路層級寬度_m 缺 {missing}；必須齊備 {list(TIER_ORDER)}。"
             "缺一層等於那個層級不存在，而「道路層級真的形成」是本票的驗收條件。"
         )
-    上限 = float(q["道路層級寬度上限_m"])
-    寬的 = {k: v for k, v in tiers.items() if v > 上限}
-    if 寬的:
+    # ★ 路寬只能取整數規劃檔（歸納檔六：臺南都計劃設路寬集中在 8／10／12／15／20／
+    #   30／40 m，不是連續分布）。不在檔內者硬錯——9.3 m、16 m 這類零碎值
+    #   照樣算得出道路率，但不是任何都市計畫會劃設的寬度。
+    #   ★ 06R3 初版的「≥20 m 硬錯」上限是由**通過審議之實案**量得的，素地盲測不得
+    #     以實案數字為生成輸入，故由本護欄取代（20 m 在臺南是常見的劃設寬度）。
+    整數檔 = tuple(sorted(float(x) for x in q["路寬整數檔_m"]))
+    零碎 = {k: v for k, v in tiers.items() if v not in 整數檔}
+    if 零碎:
         raise StrategyError(
-            f"道路層級寬度 {寬的} 超過上限 {上限:g} 公尺。"
-            "★ 通過審議之實案侵蝕法實測 **≥20 公尺佔 0.0%** —— 那一級不存在於已通過"
-            "審議的配置。調寬它會讓交付的配置偏離已核准的量級，"
-            "而三個比例照樣算得出來、Gate 也不會紅（無聲錯誤）。"
+            f"道路層級寬度 {零碎} 不在路寬整數檔 {list(整數檔)} 內。"
+            "都市計畫劃設路寬是整數規劃檔，不得產出零碎值"
+            "（歸納檔「道路層級」節：生成器應只從這幾檔挑）。"
         )
     if not (tiers["主要道路"] > tiers["次要道路"] >= tiers["服務道路"]):
         raise StrategyError(
@@ -289,6 +472,10 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
     blocks = tuple(float(x) for x in q["街廓目標面積_m2"])
     if not blocks or any(b <= 0 for b in blocks):
         raise StrategyError(f"街廓目標面積_m2 必須為正，實得 {list(blocks)}")
+    asp = [float(x) for x in q["街廓深寬比區間"]]
+    if len(asp) != 2 or not (0.0 < asp[0] < asp[1] <= 1.0):
+        raise StrategyError(f"街廓深寬比區間必須是 0 < 下限 < 上限 ≤ 1，實得 {asp}")
+    截角表 = load_chamfer_table(chamfer_path)
     if str(q["道路方位基準"]) not in ROAD_ORIENTATIONS:
         raise StrategyError(
             f"道路方位基準 {q['道路方位基準']!r} 不是 {list(ROAD_ORIENTATIONS)} 之一。"
@@ -318,8 +505,10 @@ def load_placement_rules(path: Path | None = None) -> PlacementRules:
         道路方位基準=str(q["道路方位基準"]),
         正向容差_度=float(q["正向容差_度"]),
         道路對位邊界容差_度=float(q["道路對位邊界容差_度"]),
-        道路層級寬度上限_m=float(q["道路層級寬度上限_m"]),
-        路口截角_m=float(q["路口截角_m"]),
+        路寬整數檔_m=整數檔,
+        街廓深寬比區間=(asp[0], asp[1]),
+        截角表=截角表,
+        歸納來源=歸納來源,
         出入口處數=int(q["出入口處數"]),
         出入口最小間距_m=float(q["出入口最小間距_m"]),
         綠帶收邊排平行容差_度=float(q["綠帶收邊排平行容差_度"]),
@@ -461,4 +650,11 @@ __all__ = [
     "resolve_direction",
     "rank_blocks",
     "DEFAULT_STRATEGY_FILE",
+    "DEFAULT_INDUCED_FILE",
+    "DEFAULT_CHAMFER_FILE",
+    "INDUCED_KEYS",
+    "INDUCED_MARK",
+    "ChamferTable",
+    "load_chamfer_table",
+    "load_induced",
 ]

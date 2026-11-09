@@ -1114,11 +1114,16 @@ def test_滯洪偏離臨路段側必須留痕():
     assert layouts, "偏離不得導致淘汰"
     rules = load_placement_rules()
     thr = rules.params.滯洪偏離臨路段側門檻_m
-    for lay in layouts:
+    # ★ 2026-11-09 參數改取臺南歸納檔（主要道路 16→15 m、街廓深 60~110 m）後，
+    #   臂上扣掉主軸剩 25 m，部分候選的滯洪塞得進臂內（距臨路段 0 m），不再**全部**偏離。
+    #   這條的對象是「偏離 ⇒ 留痕」；前提改為「足夠多的候選真的偏離」並只檢查那些——
+    #   不偏離者的 ⇔ 不變式由 `test_滯洪實際落點必須量出來而不是只宣告` 守。
+    偏離者 = [l for l in layouts if l.params["滯洪池_最遠距臨路段_m"] > thr]
+    assert len(偏離者) / len(layouts) >= 1 / 3, (
+        f"測資前提：長臂基地的滯洪必須多數真的偏離（實得 {len(偏離者)}/{len(layouts)}）"
+    )
+    for lay in 偏離者:
         p = lay.params
-        assert p["滯洪池_最遠距臨路段_m"] > thr, (
-            "測資前提：長臂基地的滯洪必須真的偏離，否則本條沒有鑑別力"
-        )
         assert p["滯洪池_偏離臨路段側面積_m2"] > 0.0
         留痕 = p.get("滯洪池_偏離臨路段側", "")
         assert 留痕, "偏離卻沒有留痕——報表上看不出任何異常，正是最忌的失效型態"
@@ -1837,15 +1842,16 @@ def test_配置規則載入且每項都標provenance():
     # ★ 06R3：由「設計判斷」升為「使用者專業判斷」——街廓尺度改由**通過審議之
     #   實案**校準（實案 6 塊、平均 0.881 ha），不再是產線自己挑的區間。
     #   provenance 的級別決定「改它是否需要使用者同意」，所以它本身要被守住。
-    assert rules.params.provenance["街廓目標面積_m2"] == "使用者專業判斷"
-    assert rules.params.provenance["街廓深度上下限_m"] == "使用者專業判斷"
+    # ★ 2026-11-09：街廓參數改取自臺南歸納檔（實測歸納），不再依通過審議之實案。
+    assert rules.params.provenance["街廓目標面積_m2"] == "實測歸納"
+    assert rules.params.provenance["街廓深度上下限_m"] == "實測歸納"
     assert rules.params.provenance["道路方位基準"] == "使用者專業判斷"
     assert rules.params.provenance["出入口處數"] == "使用者專業判斷"
 
 
 def test_配置參數缺provenance必須硬錯(tmp_path):
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("  街廓目標面積_m2_provenance: 使用者專業判斷", "", 1)
+    bad = src.replace("  街廓目標面積_m2_provenance: 實測歸納", "", 1)
     assert bad != src
     p = tmp_path / "缺prov.yaml"
     p.write_text(bad, encoding="utf-8")
@@ -1857,23 +1863,29 @@ def test_道路層級寬度不遞減必須硬錯(tmp_path):
     """層級寬度不遞減時，寬度分布無法用來驗證層級有沒有形成
     （初版的失效正是「層級按遞迴深度給，實際上沒有形成」）。"""
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    # ★ 06R3：主要道路由 15.0 改為 16.0（依實案校準，實案 16.0/17.6/18.7/19.3/19.6）
-    bad = src.replace("    主要道路: 16.0", "    主要道路: 8.0")
-    assert bad != src
+    # ★ 2026-11-09：層級寬度改由臺南歸納檔讀出，故改寫歸納檔副本（主要道路＝次要檔首值）。
+    import yaml as _yaml
+    from landuse_plan.siting import DEFAULT_INDUCED_FILE
+
+    raw = _yaml.safe_load(DEFAULT_INDUCED_FILE.read_text(encoding="utf-8"))
+    raw["道路層級"]["生成規則"]["基地內部層級"]["次要"] = [8]
     p = tmp_path / "不遞減.yaml"
-    p.write_text(bad, encoding="utf-8")
+    p.write_text(_yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
     with pytest.raises(StrategyError, match="遞減"):
-        load_placement_rules(p)
+        load_placement_rules(induced_path=p)
 
 
 def test_道路層級缺一層必須硬錯(tmp_path):
-    src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("    服務道路: 8.0\n", "")
-    assert bad != src
+    # ★ 2026-11-09：層級寬度改由臺南歸納檔讀出——缺層改在歸納檔副本上製造。
+    import yaml as _yaml
+    from landuse_plan.siting import DEFAULT_INDUCED_FILE
+
+    raw = _yaml.safe_load(DEFAULT_INDUCED_FILE.read_text(encoding="utf-8"))
+    del raw["道路層級"]["生成規則"]["基地內部層級"]["服務"]
     p = tmp_path / "缺層.yaml"
-    p.write_text(bad, encoding="utf-8")
-    with pytest.raises(StrategyError, match="服務道路"):
-        load_placement_rules(p)
+    p.write_text(_yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(StrategyError, match="服務"):
+        load_placement_rules(induced_path=p)
 
 
 def test_出入口位置檔位落在開區間外必須硬錯(tmp_path):
@@ -1909,9 +1921,10 @@ def test_配置規則可被外部檔覆寫():
     import tempfile
 
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
+    # ★ 外部檔寫死數值時 provenance 也要跟著改（實測歸納的值只能由歸納檔讀出）
     改 = src.replace(
-        "  街廓目標面積_m2: [11000.0, 15000.0]", "  街廓目標面積_m2: [9000.0]"
-    )
+        "  街廓目標面積_m2: 取自歸納檔", "  街廓目標面積_m2: [9000.0]"
+    ).replace("  街廓目標面積_m2_provenance: 實測歸納", "  街廓目標面積_m2_provenance: 設計判斷")
     assert 改 != src
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "自訂.yaml"

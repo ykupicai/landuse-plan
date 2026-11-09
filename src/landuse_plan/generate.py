@@ -358,7 +358,25 @@ def cut_piece(
         piece = _polygonal(work.intersection(cutter))
         rest = _polygonal(work.difference(cutter))
         if qualified(piece, single_part=True) and qualified(rest, single_part=False):
-            return _rot(piece, ang, origin=origin), _rot(rest, ang, origin=origin), name
+            out_p, out_r = _rot(piece, ang, origin=origin), _rot(rest, ang, origin=origin)
+            # ★ 取塊結果必須是**有效**幾何。被截角過的街廓（非矩形）在角隅取法下，
+            #   差集會在截角斜邊上留下自交的剩餘塊；它面積正確、通過寬度與臨路檢查，
+            #   卻讓收尾的 `unary_union` 丟 `TopologyException`（06R3 接臺南參數後
+            #   於偏斜 19° 基地實測：角隅+／角隅- 共 4 塊自交）。
+            #   修法：先 `make_valid`，面積不變才收；變了就換下一種取法——
+            #   不是吞掉例外，也不放寬面積閉合。
+            ok = True
+            fixed = []
+            for g in (out_p, out_r):
+                if not g.is_valid:
+                    g2 = _polygonal(make_valid(g))
+                    if abs(g2.area - g.area) > _AREA_EPS:
+                        ok = False
+                        break
+                    g = g2
+                fixed.append(g)
+            if ok:
+                return fixed[0], fixed[1], name
 
     return None
 
@@ -1418,12 +1436,14 @@ def split_entrance_segments(
 
 
 def chamfer_corners(
-    block: Polygon, road: BaseGeometry, size_m: float, *, tol_m: float = 0.6
+    block: Polygon, road: BaseGeometry, size_m: float, *, tol_m: float = 0.6,
+    size_fn=None, notes: list | None = None,
 ) -> tuple[Polygon, list[Polygon]]:
-    """把街廓落在**路口**的角切掉 `size_m` 公尺，回 `(截角後街廓, 切下的三角形)`。
+    """把街廓落在**路口**的角切掉，回 `(截角後街廓, 切下的三角形)`。
 
-    ★ 依據：通過審議之實案路口有 **5 條 5 公尺截角**（LINE 圖層上長度
-      5.00/5.00/5.00/5.00/5.06 的斜段）。本產線先前未做。
+    腰長：給 `size_fn(prev, here, nxt) -> (腰長 | None, 說明)` 時**逐角查**
+    （生成器傳入《臺南市建築管理自治條例》附表的查表函式），否則用固定 `size_m`。
+    `notes` 不為 None 時，每一個判為路口的角都附一筆查表說明（含免截者）。
 
     ★ 「在路口」的判定：該頂點的兩條相鄰邊**都**貼著道路面（各取邊中點附近試探）。
       只看頂點貼不貼道路不夠——街廓沿路的每一個折點都貼著道路，那樣會把整條沿街
@@ -1434,7 +1454,9 @@ def chamfer_corners(
       修法是別弄丟，不是放寬容差。
     """
     cut: list[Polygon] = []
-    if block is None or block.is_empty or block.geom_type != "Polygon" or size_m <= 0:
+    if block is None or block.is_empty or block.geom_type != "Polygon":
+        return block, cut
+    if size_fn is None and size_m <= 0:
         return block, cut
     if road is None or road.is_empty:
         return block, cut
@@ -1457,16 +1479,19 @@ def chamfer_corners(
         prev, here, nxt = cs[(i - 1) % n], cs[i], cs[(i + 1) % n]
         d0 = math.hypot(here[0] - prev[0], here[1] - prev[1])
         d1 = math.hypot(nxt[0] - here[0], nxt[1] - here[1])
-        if (
-            d0 > 2.0 * size_m and d1 > 2.0 * size_m
-            and _edge_on_road(prev, here) and _edge_on_road(here, nxt)
-        ):
-            out.append((here[0] + (prev[0] - here[0]) * size_m / d0,
-                        here[1] + (prev[1] - here[1]) * size_m / d0))
-            out.append((here[0] + (nxt[0] - here[0]) * size_m / d1,
-                        here[1] + (nxt[1] - here[1]) * size_m / d1))
-        else:
-            out.append(here)
+        sz = size_m
+        if _edge_on_road(prev, here) and _edge_on_road(here, nxt):
+            if size_fn is not None:
+                sz, why = size_fn(prev, here, nxt)
+                if notes is not None:
+                    notes.append(why)
+            if sz is not None and sz > 0 and d0 > 2.0 * sz and d1 > 2.0 * sz:
+                out.append((here[0] + (prev[0] - here[0]) * sz / d0,
+                            here[1] + (prev[1] - here[1]) * sz / d0))
+                out.append((here[0] + (nxt[0] - here[0]) * sz / d1,
+                            here[1] + (nxt[1] - here[1]) * sz / d1))
+                continue
+        out.append(here)
     if len(out) == n:
         return block, cut
     new = make_valid(Polygon(out))
@@ -1922,14 +1947,43 @@ def _build_one(
         return "畸零地處理後無可用街廓（切出來的全是細條或銳角碎片）"
     kept = sorted_parts_list(list(res.kept))
 
-    # ── ④ 路口 5 公尺截角（實案 5 條）
+    # ── ④ 路口截角：逐角查《臺南市建築管理自治條例》附表
     #
     # ★ 切下的三角形**一律回傳**：它們不進任何用地，收尾時由「道路最後推導」
     #   自動落進道路用地。丟掉會讓分區面積總和短少，而 `AreaClosureError`
     #   正是抓這件事——修法是別弄丟，不是放寬容差。
     chamfer_cuts: list[Polygon] = []
     chamfered = 0
-    if P.路口截角_m > 0:
+    截角說明: list[str] = []
+    截角腰長: list[float] = []
+    _jaxes = [a for a in axes if a.tier in _JUNCTION_TIERS]
+
+    def _width_at(a_pt, b_pt) -> float | None:
+        """邊 a→b 貼的是哪一條路：取**邊中點**到軸線距離最接近半路寬者。"""
+        mid = Point((a_pt[0] + b_pt[0]) / 2.0, (a_pt[1] + b_pt[1]) / 2.0)
+        best = None
+        for ax in _jaxes:
+            err = abs(ax.line.distance(mid) - ax.width_m / 2.0)
+            if best is None or err < best[0]:
+                best = (err, ax.width_m)
+        return None if best is None or best[0] > 1.0 else best[1]
+
+    def _chamfer_size(prev, here, nxt):
+        w1, w2 = _width_at(prev, here), _width_at(here, nxt)
+        if w1 is None or w2 is None:
+            return None, "量不到交會兩路的劃設寬度，不截角"
+        # 交叉角：以街廓在該角的**內角**表示兩路相交的角度。
+        v1 = (prev[0] - here[0], prev[1] - here[1])
+        v2 = (nxt[0] - here[0], nxt[1] - here[1])
+        ang = abs(math.degrees(math.atan2(
+            v1[0] * v2[1] - v1[1] * v2[0], v1[0] * v2[0] + v1[1] * v2[1]
+        )))
+        sz, why = P.截角表.lookup(w1, w2, ang)
+        if sz is not None:
+            截角腰長.append(sz)
+        return sz, why
+
+    if _jaxes:
         # ★ 只在**主要／次要道路**的路口截角，不含服務道路與差集殘留的道路面。
         #   用「街廓 − 全部道路面」當判定面時，格網裡幾乎每個街廓角都算路口
         #   （實測善化案 12~20 處，實案只有 5 條）。截角是交叉口的視距處理，
@@ -1944,7 +1998,9 @@ def _build_one(
         )
         新kept: list[Polygon] = []
         for b in kept:
-            nb, cc = chamfer_corners(b, _junction, P.路口截角_m)
+            nb, cc = chamfer_corners(
+                b, _junction, 0.0, size_fn=_chamfer_size, notes=截角說明
+            )
             if cc:
                 chamfered += len(cc)
                 chamfer_cuts.extend(cc)
@@ -2152,14 +2208,54 @@ def _build_one(
     #   地下式」那條註記在旁邊，看不出公設短少。
     #   獨立型式有 `det_residual` 依**實得**公園面積重算的機制（06R 修過一次），
     #   合併型式當時漏了同一件事。
+    # ── ⑥b 公園單塊放不下時，三十六點的缺口以**綠地**補足——由滯洪殘額**移撥**
+    #
+    # ★ 公園受「一塊集中」約束（使用者 2026-09-01），街廓都小於公園目標時只能整塊
+    #   指派，實得小於目標，三十六點因此短少；在有效門檻 15%（善化 Layer 2）下，
+    #   那等於 Gate 不通過。06R3 接臺南參數（街廓深 60~110 m）後實測：合成基地
+    #   2/18 個候選只有 14.77%。
+    # ★ 修法是**移撥**而非加量：滯洪池計入三十四點但不計入三十六點，綠地兩者皆計。
+    #   把殘額中超出滯洪最小量體的部分改編為綠地，三十四點的公設總量**不變**、
+    #   三十六點補足。不新增公設、不吃可建築土地。
+    #   公園本身仍是一塊（綠地是另一種用地，不違反「公園一塊集中」）。
+    #   移撥上限＝滯洪殘額扣掉滯洪最小量體；不夠補時照舊留短少痕。
+    pg_now = gb.area_m2 + park_actual
+    缺口_pg = max(0.0, need_pg - pg_now)
+    if merged:
+        可移撥 = max(0.0, det_residual)
+    else:
+        可移撥 = max(0.0, det_area - det_min)
+    擬移撥_m2 = min(缺口_pg, 可移撥) if 缺口_pg > 1.0 else 0.0
+    # ★ 移撥**只切塊、不整塊指派**。滯洪的放置迴圈在切不動時會整塊指派（寧可超額），
+    #   沿用它放綠地會把一個 147 ㎡ 的缺口變成一整塊 6,226 ㎡ 的綠地——實測公設
+    #   0.4242 對目標 0.3550。綠地補足是「微調」，切不動就不補、照舊留短少痕，
+    #   沒移撥出去的面積回到滯洪（三十四點總量不變）。
+    綠地補足_m2 = 0.0
+    if 擬移撥_m2 >= hy.最小街廓面積_m2:
+        for blk in [b for b in rank_blocks(available, site_geom, d_park) if eligible(b)][
+            :_MAX_CUT_ATTEMPTS
+        ]:
+            cut = cut_piece(
+                blk, d_park.vector if any(d_park.vector) else _cut_vec, 擬移撥_m2,
+                min_width_m=min_width, min_area_m2=min_area, accept=road_frontage_ok,
+            )
+            if cut is None:
+                continue
+            piece, rest, _mode = cut
+            assigned.append(("綠地", piece))
+            available.remove(blk)
+            available = sorted_parts_list(available + parts_of(rest))
+            綠地補足_m2 = piece.area
+            break
+
     合併補配_m2 = 0.0
     if merged:
-        合併補配_m2 = max(0.0, det_residual)
+        合併補配_m2 = max(0.0, det_residual - 綠地補足_m2)
         det_placements = (
-            (("滯洪池", det_residual, d_det),) if det_residual > _AREA_EPS else ()
+            (("滯洪池", 合併補配_m2, d_det),) if 合併補配_m2 > _AREA_EPS else ()
         )
     else:
-        det_placements = (("滯洪池", det_area, d_det),)
+        det_placements = (("滯洪池", det_area - 綠地補足_m2, d_det),)
     for use, want, d in det_placements:
         if want <= _AREA_EPS:
             continue
@@ -2488,7 +2584,9 @@ def _build_one(
             "兩處是對審議規範二十五點「消防救災路線」的**實質回應**，"
             "但二十五點本身沒有「兩處」這個數字。"
         ),
-        "路口截角_m": P.路口截角_m,
+        "路口截角_查表來源": P.截角表.source,
+        "路口截角_各處腰長_m": sorted(截角腰長),
+        "路口截角_查表說明": sorted(set(截角說明)),
         # ★ 合併型式下這一塊**既是公園也是滯洪池**，故兩組欄位都報同一塊的面積，
         #   並明白寫「不可相加」。原本 `鄰里公園_面積_m2` 在合併時是 **0**，
         #   於是「公園達最小可用量體」這件事在合併候選上**看起來全部不合格**，
@@ -2501,6 +2599,17 @@ def _build_one(
         # ★ 合併塊實得不足時另配一宗**獨立**滯洪補足殘額。這件事必須看得見：
         #   否則「合併型式卻出現滯洪池用地」讀起來像 bug，而它其實是補配。
         "滯洪_合併塊短少補配_m2": round(合併補配_m2, 1),
+        "綠地補足_m2": round(綠地補足_m2, 1),
+        "綠地補足_依據": (
+            "公園單塊實得小於目標，三十六點缺口由滯洪殘額**移撥**為綠地"
+            f"（缺口 {缺口_pg:,.0f} ㎡、可移撥 {可移撥:,.0f} ㎡、擬移撥 {擬移撥_m2:,.0f} ㎡、"
+            f"實際切得 {綠地補足_m2:,.0f} ㎡）。"
+            "三十四點公設總量不變；滯洪仍保留最小量體。"
+            if 綠地補足_m2 > 0 else (
+                f"擬移撥 {擬移撥_m2:,.0f} ㎡ 但切不出合格綠地（或小於最小街廓面積），未移撥"
+                if 擬移撥_m2 > 0 else "公園實得已達三十六點目標，無須移撥"
+            )
+        ),
         "滯洪_合併塊短少補配依據": (
             "合併塊由整塊指派取得，實得可能小於「公園 ＋ 滯洪」目標；"
             "殘額另配一宗獨立滯洪池補足，否則公設會安靜地短少"
@@ -2521,7 +2630,10 @@ def _build_one(
         "路口截角_判定面取層級": list(_JUNCTION_TIERS),
         "路口截角_面積_m2": round(sum(g.area for g in chamfer_cuts), 2),
         "路口截角_依據": (
-            f"路口切 {P.路口截角_m:g} 公尺截角（實案 5 條，長度 5.00~5.06 公尺）。"
+            "腰長**逐角查**《臺南市建築管理自治條例》附表（config/rules/截角附表.yaml，"
+            "法條級）：交會兩路的劃設寬度四捨五入後查表；交叉角 >120° 依附註六免截；"
+            "切角為等腰三角形（附註五）。表列欄之間的路寬取不大於它的最大表列欄"
+            "（附表未明定，本產線讀法，`路口截角_查表說明` 會標 ⚠）。"
             "判定面只取**主要／次要道路**（服務道路端的小轉角不是路口）。"
             "判定為路口的角＝該頂點的**兩條**相鄰邊都貼著道路面"
             "（只看頂點貼不貼道路會把整條沿街邊界削成鋸齒）。"
@@ -2539,6 +2651,17 @@ def _build_one(
             else f"★ 已切回「{road_orientation}」——**非**使用者 2026-09-02 定案的主導邊界"
         ),
         "道路方位基準_依據": axis_basis,
+        # ★ 歸納檔「街廓座向.容許」：主座向距基地邊界主導方向**或**正向 ≤10° 即屬常態。
+        #   這是**驗收**，不是吸附規則——不把主軸往正向拉（使用者 2026-09-02 定案主導邊界，
+        #   「正東西南北」是他對同一件事的近似描述）。
+        "座向_距主導邊界_度": round(deviation_from(axis_deg % 180.0, grid_base), 4),
+        "座向_距正向_度": round(deviation_from_cardinal(axis_deg % 180.0), 4),
+        "座向_屬常態": (
+            min(deviation_from(axis_deg % 180.0, grid_base),
+                deviation_from_cardinal(axis_deg % 180.0)) <= P.道路對位邊界容差_度
+        ),
+        "座向_常態容差_度": P.道路對位邊界容差_度,
+        "參數_歸納來源": dict(P.歸納來源),
         "基準格網方位_度": round(grid_base % 90.0, 4),
         "主導邊界方向明細": grid_detail or None,
         "主軸方位角_度": round(axis_deg % 180.0, 4),
@@ -2772,7 +2895,13 @@ def _build_one(
         "公設實際比例_範圍內": round(公設面積 / site_area, 6) if site_area else None,
         "公設超出範圍內目標_m2": round(公設面積 - inrange_ratio * site_area, 2),
         "公園綠地廣場兒童遊樂場比例": round(公園綠地面積 / site_area, 6) if site_area else None,
-        "公園綠地目標比例": round(P.公園綠地目標比例 + P.餘裕, 6),
+        # ★ 生成目標＝**有效門檻**（Layer 1／Layer 2 取嚴）＋餘裕，不是 YAML 的全國值。
+        #   原本這裡與下方的短少留痕都用 `P.公園綠地目標比例`（全國 10%）：善化有效門檻
+        #   15% 時，一個 14.77% 的候選拿不到任何警示（14.77 > 10.5），Gate 三十六點
+        #   卻會判它不通過——生成端對自己沒達標**一聲不吭**。
+        #   06R3 接臺南參數後實測（合成大農業介面基地）抓到：2/18 個候選 14.77%、無留痕。
+        "公園綠地目標比例": round(eff_pg + P.餘裕, 6),
+        "公園綠地目標比例_全國值": round(P.公園綠地目標比例 + P.餘裕, 6),
         "整塊指派超額_m2": round(max(0.0, 超額), 2),
         "建蔽率_pct": building_coverage_pct,
         "容積率_pct": floor_area_ratio_pct,
@@ -2812,14 +2941,17 @@ def _build_one(
             "列待人工確認。本規範不要求二條獨立聯外道路（那是非都市總編§26，不可互引）。"
         ),
     }
-    if 公園綠地面積 < (P.公園綠地目標比例 + P.餘裕) * site_area - 1.0:
+    if 公園綠地面積 < (eff_pg + P.餘裕) * site_area - 1.0:
         params["⚠公園綠地未達三十六點生成目標"] = (
             f"公園綠地廣場兒童遊樂場合計 {公園綠地面積 / site_area:.2%}，低於生成目標 "
-            f"{P.公園綠地目標比例 + P.餘裕:.2%}（三十六點法定下限 "
-            f"{P.公園綠地目標比例:.0%}）。成因：鄰里公園是**單塊**約束"
+            f"{eff_pg + P.餘裕:.2%}（三十六點有效門檻 {eff_pg:.0%}；"
+            f"{門檻來源}）。"
+            + ("★ **低於有效門檻本身**，Gate 三十六點將判不通過。"
+               if 公園綠地面積 < eff_pg * site_area - 1.0 else "")
+            + "成因：鄰里公園是**單塊**約束"
             f"（使用者 2026-09-01 決定「一塊集中」），而本方案切出的街廓中最大者"
             f"只有 {max(grid_areas):,.0f} ㎡，單塊放不下所需的公園量體，"
-            f"實得 {sum(g.area for u, g in assigned if u == '公園'):,.0f} ㎡。"
+            f"實得 {sum(g.area for u, g in assigned if u == park_use):,.0f} ㎡。"
             "★ 本項只標明**不淘汰**：三十六點由 `evaluate()` 依法定門檻判定，"
             "生成端不代為裁決。可照做的調整：改大 `--block-areas`（切出較大的街廓），"
             "或請使用者裁示是否允許公園分為兩塊。"
