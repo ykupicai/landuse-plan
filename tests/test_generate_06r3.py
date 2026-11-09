@@ -34,7 +34,12 @@ import yaml
 from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
 from shapely.ops import unary_union
 
-from landuse_plan.generate import MIN_ENTRANCE_M, chamfer_corners, generate
+from landuse_plan.generate import (
+    MIN_ENTRANCE_M,
+    chamfer_corners,
+    generate,
+    split_entrance_segments,
+)
 from landuse_plan.geom_hygiene import parts_of
 from landuse_plan.metrics import PARK_GREEN_USES
 from landuse_plan.siting import (
@@ -329,15 +334,17 @@ def test_公園綠地分子不含道路與滯洪池():
 def test_街廓平均面積落在區間_不得斷言等於實案值():
     """★ 區間而非等值：實案 0.881 ha 是**量級參考**，不是要複製的答案。
 
-    區間刻意寬（0.40~1.60 ha）：本檔用的是合成基地，實案數值不能為它背書。
-    真正有鑑別力的是**與 06R2 的落差**——06R2 為 0.30~0.54 ha，
-    下界 0.40 因此擋得住「退回 06R2 的街廓尺度」。
+    下界 **0.60** 是量出來的，不是挑一個好看的數：同一組合成基地上
+    06R2 的檔位 [7000, 11000] 實得 **0.517~0.783** ha、06R3 的 [11000, 15000]
+    實得 **0.695~1.220** ha——0.60 是唯一落在兩者之間的門檻。
+    ★ 原本寫 0.40，突變檢查（把檔位退回 06R2）實測 **GREEN**：
+      下界太鬆，這條斷言守不到「街廓有沒有真的放大」。
     """
     _site, _ctx, lays = _swept(0.0)
     assert lays
     for lay in lays:
         ha = lay.params["街廓平均面積_ha"]
-        assert 0.40 <= ha <= 1.60, (lay.layout_id, ha)
+        assert 0.60 <= ha <= 1.60, (lay.layout_id, ha)
         # ★ 平均會把大塊與殘格互相抵銷，故**最大塊**另設上限：
         #   一塊 4.6 公頃的「街廓」在 06R2 出現過，而平均值看起來還在區間裡。
         assert lay.params["街廓面積區間_m2"][1] <= 2.5e4, (
@@ -494,6 +501,27 @@ def test_出入口處數為兩處且各處都達最小長度():
         assert all(s >= MIN_ENTRANCE_M - 1e-6 for s in segs), (lay.layout_id, segs)
 
 
+def test_接觸段分類_零星段不得被算成一處出入口():
+    """★ 直接單元測分類規則。
+
+    整合測試上這件事**零鑑別力**：合成基地不一定生得出零星接觸段，
+    於是「把零星段也算成出入口」這個突變實測 **GREEN**
+    （＝「兩處」這個驗收條件對任何實作都成立）。
+    實案（善化）量到的正是 [1.4, 1.9, 16.1, 21.9]——用它當輸入。
+    """
+    大, 小 = split_entrance_segments([1.4, 1.9, 16.1, 21.9])
+    assert 大 == [16.1, 21.9], 大
+    assert 小 == [1.4, 1.9], 小
+    # 邊界值：正好等於門檻者算一處（`>=`，不是 `>`）
+    大2, 小2 = split_entrance_segments([MIN_ENTRANCE_M, MIN_ENTRANCE_M - 0.01])
+    assert 大2 == [round(MIN_ENTRANCE_M, 1)] and len(小2) == 1
+    # 互斥 ＋ 聯集為全部（順序無關）
+    src = [0.6, 1.4, 8.0, 12.3, 30.0]
+    大3, 小3 = split_entrance_segments(src)
+    assert sorted(大3 + 小3) == sorted(round(x, 1) for x in src)
+    assert not (set(大3) & set(小3))
+
+
 def test_零星接觸段與出入口互斥且聯集為全部接觸():
     """分類門檻就是 `MIN_ENTRANCE_M`；兩個清單互斥、合計等於總接觸長度。"""
     _site, _ctx, lays = _swept(0.0)
@@ -548,6 +576,32 @@ def test_兩處出入口的間距不得小於門檻():
             assert d.get("第二處出入口_未成立原因") is None, lay.layout_id
         else:
             assert d.get("第二處出入口_未成立原因"), lay.layout_id
+
+
+def test_臨路段短於最小間距時開不出第二處且必須留原因():
+    """★ 補「開不出第二處」那條分支的覆蓋。
+
+    突變檢查實測：把 `第二處出入口_未成立原因` 改成恆為 None 仍然 **GREEN**——
+    合成基地上每個候選都開得出第二處，`else` 分支從未執行，那些斷言是**零斷言**。
+    這裡用一段**短於最小間距**的臨路段強迫它走進去。
+    """
+    P = load_placement_rules().params
+    site = mk_site(300.0, 300.0)
+    # 臨路段長度 ≈ 周長 × 0.025 ＝ 30 m < 出入口最小間距 40 m
+    ctx = ctx_for(site, access=(0.90, 0.925), agriculture=(0.10, 0.72),
+                  community=(0.75, 0.88), access_compass="北",
+                  ag_compass="南", comm_compass="東")
+    臨路長 = ctx.reading.primary_access.length_m
+    assert 臨路長 < P.出入口最小間距_m, (臨路長, P.出入口最小間距_m)
+    lays = generate(site, ctx, dict(GEN_PARAMS, effective_park_green_ratio=_TH))
+    assert lays, "短臨路段不得導致淘汰——開不出第二處只是少一處，不是無解"
+    for lay in lays:
+        d = lay.params["路網幾何細節"]
+        assert d.get("第二處出入口") is None, lay.layout_id
+        原因 = d.get("第二處出入口_未成立原因")
+        assert 原因, f"{lay.layout_id} 開不出第二處卻沒留原因"
+        assert any("最小間距" in x or "容不下" in x for x in 原因), 原因
+        assert lay.params["出入口_處數"] == 1, lay.params["出入口_各處接觸長度_m"]
 
 
 def test_出入口處數目標為yaml值且實得不得超過它():

@@ -1398,6 +1398,25 @@ def _is_public(use: str) -> bool:
     return use in PUBLIC_FACILITY_USES or use in UTILITY_FACILITY_USES
 
 
+def split_entrance_segments(
+    lengths: Sequence[float], *, min_m: float = MIN_ENTRANCE_M
+) -> tuple[list[float], list[float]]:
+    """把「道路面與臨路段的接觸段長度」分成**出入口**與**零星接觸段**。
+
+    回 `(出入口段, 零星段)`，兩者皆已排序、四捨五入到 0.1 m，且**互斥、聯集為全部**。
+
+    ★ 為什麼獨立成函式：這條分類規則是「出入口 2 處」這個驗收條件的**全部**依據。
+      `road_probe` 外脹之後，沿臨路段的道路面會蹭出 1~2 公尺的零星接觸
+      （實測善化案 [1.4, 1.9, 16.1, 21.9]）。把它們算成出入口，「兩處」就對
+      **任何**實作都成立——永真的驗收條件等於沒有驗收條件。
+      ★★ 而合成基地上不一定生得出零星段，於是「分類是否正確」在整合測試上
+      **零鑑別力**（突變檢查實測 GREEN）。抽成純函式才釘得住。
+    """
+    大 = sorted(round(float(x), 1) for x in lengths if float(x) >= min_m)
+    小 = sorted(round(float(x), 1) for x in lengths if float(x) < min_m)
+    return 大, 小
+
+
 def chamfer_corners(
     block: Polygon, road: BaseGeometry, size_m: float, *, tol_m: float = 0.6
 ) -> tuple[Polygon, list[Polygon]]:
@@ -2242,11 +2261,8 @@ def _build_one(
     #   `road_probe` 外脹之後，沿臨路段的道路面會蹭出 1~2 公尺的零星接觸
     #   （實測善化案 [1.4, 1.9, 16.1, 21.9]）——把它們算成出入口，
     #   「兩處」這個驗收條件就會**永真**，而永真的驗收條件等於沒有驗收條件。
-    出入口段 = sorted(
-        round(g.length, 1) for g in _ent_parts if g.length >= MIN_ENTRANCE_M
-    )
-    出入口零星段 = sorted(
-        round(g.length, 1) for g in _ent_parts if g.length < MIN_ENTRANCE_M
+    出入口段, 出入口零星段 = split_entrance_segments(
+        [g.length for g in _ent_parts]
     )
 
     # ── 組裝 parcels

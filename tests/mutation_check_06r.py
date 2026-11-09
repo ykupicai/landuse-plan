@@ -39,6 +39,7 @@ RULES = ROOT / "config" / "rules" / "公設配置策略.yaml"
 T = "tests/test_generate_06r.py::"
 G = "tests/test_generate_subdivision.py::"
 L2 = "tests/test_layer2_06r3.py::"
+T3 = "tests/test_generate_06r3.py::"
 
 CASES = [
 
@@ -553,6 +554,166 @@ CASES = [
      "            access_frontage_length_m=access_frontage_length_m,",
      "            access_frontage_length_m=None,",
      L2 + "test_pipeline端到端_layer2生效且臨路長度接得上"),
+
+    # ══════════════════════════════════════════ ticket 06R3 B 部（依通過審議配置校準）
+    #
+    # T3 = 06R3 的 B 部測試檔。★ 每一點都對應一個「這裡改壞了會無聲」的機制。
+
+    # ── B-1 主導邊界方向
+    ("主導方向改用窄視窗（≈固定分箱）", SRC / "subdivide.py",
+     "    window_deg: float = 5.0,",
+     "    window_deg: float = 0.5,",
+     T3 + "test_主導方向須用滑動視窗_固定分箱會把主導群切在箱界上"),
+    ("mod90 圓平均改成算術平均", SRC / "subdivide.py",
+     "    return round((math.degrees(math.atan2(sy, sx)) / 4.0) % 90.0, 4)",
+     "    return round(\n"
+     "        sum(L * b for L, b in items) / max(sum(L for L, _ in items), 1e-9), 4\n"
+     "    )",
+     T3 + "test_mod90圓平均不得用算術平均_跨0與90的群會落在最遠處"),
+    ("mod90 距離忘了繞回（88 與 2 變成差 86）", SRC / "subdivide.py",
+     "    d = abs(a_deg - b_deg) % 90.0\n    return min(d, 90.0 - d)",
+     "    d = abs(a_deg - b_deg) % 90.0\n    return d",
+     T3 + "test_mod90距離視平行與垂直皆為對位"),
+    ("邊界全短於門檻時仍猜一個方向", SRC / "subdivide.py",
+     '        return 0.0, {\n            "主導邊界方向_度": 0.0,',
+     '        return 45.0, {\n            "主導邊界方向_度": 45.0,',
+     T3 + "test_全部邊界都短於取樣門檻時退回正向並留痕_不得猜方向"),
+    ("對基準格網的偏差改用 mod 180（垂直不算對位）", SRC / "subdivide.py",
+     "    d = (bearing_deg - base_deg) % 90.0\n    return min(d, 90.0 - d)",
+     "    d = (bearing_deg - base_deg) % 180.0\n    return min(d, 180.0 - d)",
+     T3 + "test_偏斜基地的路網對位主導邊界_而不是正向"),
+    ("YAML 方位基準退回正向", RULES,
+     "  道路方位基準: 主導邊界",
+     "  道路方位基準: 正向",
+     T3 + "test_偏斜基地的路網對位主導邊界_而不是正向"),
+    ("次級群未實作的留痕被拿掉", SRC / "subdivide.py",
+     '        detail["★次級格網"] = (',
+     '        detail["次級格網_已實作"] = (',
+     T3 + "test_次級格網未實作時必須留痕_不得只是不做"),
+
+    # ── B-2 隔離手段：綠地／道路由有效門檻牽引
+    ("隔離綠帶一律鋪滿義務側（比例寫死）", SRC / "generate.py",
+     "    if 全用綠地可得 > need_pg > 0.0:\n        green_fraction = need_pg / 全用綠地可得",
+     "    if False:\n        green_fraction = need_pg / 全用綠地可得",
+     T3 + "test_有效門檻愈高則綠地用得愈多_比例不得寫死"),
+    ("忽略呼叫端餵入的有效門檻，一律用 YAML 全國值", SRC / "generate.py",
+     "    eff_pg = P.公園綠地目標比例 if eff_park_green_ratio is None else float(eff_park_green_ratio)",
+     "    eff_pg = P.公園綠地目標比例",
+     T3 + "test_門檻缺值時退回全國值並留痕_不得靜默沿用"),
+    ("毗鄰農業介面改量全周界（不只義務側）", SRC / "generate.py",
+     "        [f.boundary for f in (reading.greenbelt_frontages if reading else ())",
+     "        [f.boundary for f in (reading.frontages if reading else ())",
+     T3 + "test_住宅區不得毗鄰農業介面_逐零件量_不是抽樣宣告"),
+
+    # ── B-3 街廓放大
+    ("未切分的大塊改成只回報不淘汰", SRC / "generate.py",
+     "_MAX_BLOCK_MULTIPLE = 2.0",
+     "_MAX_BLOCK_MULTIPLE = 100.0",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[L\u5f62]"),
+    ("分支門檻退回 8 公尺（短樁分支照樣算分支）", SRC / "generate.py",
+     "        if ln is None or ln.length < P.街廓深度下限_m:\n            continue\n        n_rib += 1",
+     "        if ln is None or ln.length < MIN_FRONTAGE_M:\n            continue\n        n_rib += 1",
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[L\u5f62]"),
+    ("交叉性護欄改回只看層級（連接段就算分支）", SRC / "generate.py",
+     '    return any(\n        a.tier == "次要道路" and a.role.startswith(_RIB_ROLE_PREFIX) for a in axes\n    )',
+     '    return any(a.tier == "次要道路" for a in axes)',
+     T + "test_街廓面積區間必須一併回報_平均數會藏起未切分的大塊[L\u5f62]"),
+    ("深度上限改回 110（實案最深街廓 116.2 m 會被排除）", RULES,
+     "  街廓深度上下限_m: [80.0, 120.0]",
+     "  街廓深度上下限_m: [80.0, 110.0]",
+     T3 + "test_深度上下限的yaml值須涵蓋實案深度"),
+    ("街廓目標面積退回 06R2 的檔位", RULES,
+     "  街廓目標面積_m2: [11000.0, 15000.0]",
+     "  街廓目標面積_m2: [7000.0, 11000.0]",
+     T3 + "test_街廓平均面積落在區間_不得斷言等於實案值"),
+
+    # ── B-4 路口 5 公尺截角
+    ("截角判定面改成全部道路面", SRC / "generate.py",
+     '_JUNCTION_TIERS: tuple[str, ...] = ("主要道路", "次要道路")',
+     '_JUNCTION_TIERS: tuple[str, ...] = ("主要道路", "次要道路", "服務道路")',
+     T3 + "test_截角判定面只取主次要道路_不含服務道路"),
+    ("截角改成只看頂點貼不貼道路（削整條沿街邊界）", SRC / "generate.py",
+     "            and _edge_on_road(prev, here) and _edge_on_road(here, nxt)",
+     "            and (_edge_on_road(prev, here) or _edge_on_road(here, nxt))",
+     T3 + "test_截角只切兩邊都貼道路的頂點_不得削整條沿街邊界"),
+    ("截下的三角形不回傳（面積閉合靠容差吸收）", SRC / "generate.py",
+     "    cut = [g for g in sorted_parts_list(parts_of(lost)) if g.area > _AREA_EPS]\n    return new, cut",
+     "    cut = []\n    return new, cut",
+     T3 + "test_截角面積必須回傳_不得憑空消失"),
+    ("YAML 截角尺寸歸零", RULES,
+     "  路口截角_m: 5.0",
+     "  路口截角_m: 0.0",
+     T3 + "test_截角在配置中存在且面積閉合維持"),
+
+    # ── B-5 出入口兩處
+    # ★ 這一點原本定位在 `_build_one` 的清單推導、測試指向整合測試——實測 **GREEN**：
+    #   合成基地不一定生得出零星接觸段，分類錯了在整合層看不出來。
+    #   分類規則已抽成純函式 `split_entrance_segments`，突變點與測試一併降到單元層。
+    ("零星接觸段也算一處出入口（「兩處」變永真）", SRC / "generate.py",
+     "    大 = sorted(round(float(x), 1) for x in lengths if float(x) >= min_m)",
+     "    大 = sorted(round(float(x), 1) for x in lengths)",
+     T3 + "test_接觸段分類_零星段不得被算成一處出入口"),
+    ("YAML 出入口處數改回 1", RULES,
+     "  出入口處數: 2",
+     "  出入口處數: 1",
+     T3 + "test_兩處出入口的間距不得小於門檻"),
+    ("第二處出入口不檢查最小間距", SRC / "generate.py",
+     '            if pt.distance(entry) < P.出入口最小間距_m:\n                第二出入口_否決.append(',
+     '            if False:\n                第二出入口_否決.append(',
+     T3 + "test_兩處出入口的間距不得小於門檻"),
+    ("出入口兩處的 provenance 不再標明「不是法條」", SRC / "generate.py",
+     '            "★★ **不是法條**：本規範**不要求**二條獨立聯外道路（那是**非都市土地**"',
+     '            "（依審議規範二十五點消防救災路線之要求）"',
+     T3 + "test_出入口兩處的provenance必須標明不是法條"),
+    # ★ 原本指向 `test_兩處出入口的間距不得小於門檻`——實測 **GREEN**：
+    #   該測試的 `else`（開不出第二處）分支在合成基地上從未執行，等於零斷言。
+    #   已補一組臨路段短於最小間距的測資，突變點改指向它。
+    ("第二處出入口不成立時不留原因", SRC / "generate.py",
+     '                "第二處出入口_未成立原因": 第二出入口_否決 or ["未記錄"],',
+     '                "第二處出入口_未成立原因": None,',
+     T3 + "test_臨路段短於最小間距時開不出第二處且必須留原因"),
+
+    # ── B-6 道路層級的分布
+    ("道路層級寬度上限的護欄失效", RULES,
+     "  道路層級寬度上限_m: 19.9",
+     "  道路層級寬度上限_m: 99.0",
+     T3 + "test_層級寬度達上限者必須硬錯"),
+    ("「≥10 公尺」的層級門檻改成 ≥8 公尺（佔比恆為 1.0）", SRC / "generate.py",
+     "                    if P.道路層級寬度_m.get(t, 0.0) >= 10.0",
+     "                    if P.道路層級寬度_m.get(t, 0.0) >= 8.0",
+     T3 + "test_十公尺以上佔比的分母是逐層扣除後的道路面積"),
+
+    # ── B-7 滯洪與公園合併（新維度帶進來的四條無聲退化）
+    ("合併型式的殘額不依實得面積重算（公設安靜短少）", SRC / "generate.py",
+     '        det_placements = (\n            (("滯洪池", det_residual, d_det),) if det_residual > _AREA_EPS else ()\n        )',
+     '        det_placements = ()',
+     T + "test_公設比例不得低於範圍內目標亦不得大幅超額"),
+    ("置中的零向量直接拿去取塊（退化成整塊指派、公設超額）", SRC / "generate.py",
+     "    for blk in ranked[:_MAX_CUT_ATTEMPTS]:\n        if blk.area <= park_area + _AREA_EPS:\n            continue\n        cut = cut_piece(\n            blk, _cut_vec, park_area,",
+     "    for blk in ranked[:_MAX_CUT_ATTEMPTS]:\n        if blk.area <= park_area + _AREA_EPS:\n            continue\n        cut = cut_piece(\n            blk, d.vector, park_area,",
+     T + "test_公設比例不得低於範圍內目標亦不得大幅超額"),
+    ("公園整塊指派改回無條件取最大（目標小時超額 20 個百分點）", SRC / "generate.py",
+     '        達標 = [b for b in cands if b.area >= park_area - _AREA_EPS]\n        if 達標:',
+     '        達標 = []\n        if 達標:',
+     T + "test_鄰里公園整塊指派時必須取可選的最大塊"),
+    ("公園面積用寫死的「公園」而非 park_use（合併候選歸零）", SRC / "generate.py",
+     '        "鄰里公園_面積_m2": round(\n            sum(g.area for u, g in assigned if u == park_use), 1\n        ),',
+     '        "鄰里公園_面積_m2": round(\n            sum(g.area for u, g in assigned if u == "公園"), 1\n        ),',
+     T + "test_鄰里公園達最小可用量體"),
+    ("合併時不列人工確認地下式", SRC / "generate.py",
+     '        params["⚠公園兼滯洪池_須人工確認地下式"] = (',
+     '        params["公園兼滯洪池_計入說明"] = (',
+     T3 + "test_滯洪與公園合併時必須列人工確認地下式_且比例可驗"),
+    ("合併塊短少補配的留痕被拿掉", SRC / "generate.py",
+     '        "滯洪_合併塊短少補配_m2": round(合併補配_m2, 1),',
+     '        "滯洪_合併塊短少補配_m2": 0.0,',
+     T + "test_滯洪預設地面式且不計入三十六點分子"),
+
+    # ── B-8 方位基準的警示不得恆亮
+    ("方位警示改回與寫死的「正向」比較（恆亮）", SRC / "generate.py",
+     "    if road_orientation != P.道路方位基準:",
+     '    if road_orientation != "正向":',
+     T3 + "test_方位基準切回時才留痕_不得恆亮"),
 
 ]
 
