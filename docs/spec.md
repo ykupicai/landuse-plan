@@ -3,7 +3,7 @@
 - 狀態：草稿，待使用者核可
 - 產出日期：2026-08-30
 - 前置：grill-me 第 1 階段（grilling）已完成並取得共識確認
-- 落地位置：核可後移至 `C:\Users\user\Documents\Claude\Projects\土地使用計畫產線`（新 git repo）
+- 落地位置：核可後移至 `C:\Users\user\Documents\Claude\Projects\土地使用計畫產線_landuse-plan`（新 git repo）
 - v1 案型：都市計畫農業區變更（都市計畫法§27Ⅰ 個案變更）
 
 ---

@@ -7,7 +7,7 @@
 # 代價（已知並接受）：與 `大量圖資轉換工具` 路徑耦合，該專案搬家本產線會壞。
 # 以啟動硬檢查換取「壞掉時會立刻知道」。
 
-sibling_repo: C:\Users\user\Documents\Claude\Projects\大量圖資轉換工具
+sibling_repo: C:\Users\user\Documents\Claude\Projects\大量圖資轉換工具_land-evaluate
 
 interpreters:
   # 產線主體。有 geopandas 1.1.2 / shapely 2.1.2 / ezdxf / openpyxl / python-docx。無 osgeo。
@@ -29,9 +29,10 @@ layers:
     required: true
     note: 2019 舊版、粗版。截角與細長道路會判錯，僅作 fallback；優先走縣市圖台。
   地籍圖資:
-    path: 地籍圖資
-    relative_to: sibling_repo
+    path: \\192.168.1.134\Public-TN\3. 圖資\gis圖資\地段地籍圖資\各縣市\2022地籍
+    relative_to: absolute
     required: true
+    note: 2026-12-07 起與大量圖資轉換工具同步改讀 NAS 2022地籍（已建 .qix 索引）。
   既有道路:
     path: 2021 國道省道以外道路
     relative_to: sibling_repo

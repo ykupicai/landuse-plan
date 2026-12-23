@@ -29,7 +29,7 @@ ZONE_FILL = {
 
 
 def main():
-    state = r"C:\Users\user\Documents\Claude\Projects\土地使用計畫產線\outputs\善化圳西段"
+    state = r"C:\Users\user\Documents\Claude\Projects\土地使用計畫產線_landuse-plan\outputs\善化圳西段"
     site = _wkt.loads(json.load(open(f"{state}/artifacts/site.json", encoding="utf-8"))["wkt"])
     rd = json.load(open(f"{SP}/reading.json", encoding="utf-8"))
 
