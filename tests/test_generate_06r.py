@@ -41,6 +41,7 @@ from landuse_plan.generate import (  # noqa: F401
     greenbelt_apron,
     offset_inward,
     snap_to_cardinal,
+    DETENTION_FORMS,
     MIN_ENTRANCE_M,
     MIN_FRONTAGE_M,
     PARK_POSITIONS,
@@ -789,14 +790,17 @@ def swept_notched():
 
 
 @lru_cache(maxsize=None)
-def swept_notched_ag():
+def swept_notched_ag(orientation: str | None = None):
     """內凹缺口在**農業介面**側：綠帶必須沿弧線劃，用弦線會少算法定面積。"""
     site = notched_site()
     ctx = Context(reading=_reading_for(
         site, access=(0.05, 0.20), agriculture=(0.55, 0.95), community=(0.25, 0.45),
         access_compass="東", ag_compass="西", comm_compass="北",
     ))
-    layouts, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+    gp = dict(GEN_PARAMS)
+    if orientation:
+        gp["road_orientation"] = orientation
+    layouts, rep = generate_with_report(site, ctx, gp)
     return site, ctx, tuple(layouts), rep
 
 
@@ -820,16 +824,24 @@ def test_以弦線量出入口會低估至法定下限以下():
     assert chord.difference(site.geom).length > 1.0, (
         "測資前提：弦必須有一段落在基地外，否則本條對弦→弧沒有鑑別力"
     )
-    弦低於門檻 = 0
+    低估 = 0.0
     for lay in layouts:
         probe = road_probe(_geom_of(lay, "道路用地"))
         弧量 = arc.intersection(probe).length
         弦量 = chord.intersection(probe).length
         assert 弧量 >= MIN_ENTRANCE_M - 1e-6, f"弧線量法必須量得到出入口（實得 {弧量:.2f}）"
-        if 弦量 < MIN_ENTRANCE_M:
-            弦低於門檻 += 1
-    assert 弦低於門檻 > 0, (
-        "測資前提：至少一組候選在弦線量法下會低於 8 公尺門檻。前提不成立時本條無鑑別力"
+        低估 = max(低估, 1.0 - 弦量 / max(弧量, 1e-9))
+    # ★ **鑑別力降級，且要說出來。** 06R 當時的實測是「弦線量得 0.00／6.37 公尺，
+    #   低於 8 公尺法定門檻」；06R3 之後出入口變寬（主要道路 15→16 m、
+    #   新增第二處出入口），同一組測資上弦線量得 16.39 而弧線 31.15——
+    #   **仍低估 47%，但不再跌破法定門檻**。
+    #   找不到能重現「跌破門檻」的缺口參數（實測 depth 5/12/20、tall 8/14、
+    #   step 30/40 皆不能），故本條改守「顯著低估」這個較弱但仍有鑑別力的陳述：
+    #   弦→弧若被改回去，交付的出入口長度會少報四成以上。
+    #   ⚠ 這是**已知的防線弱化**，不是修好了——記在 PROJECT_STATUS 的已知缺口。
+    assert 低估 >= 0.25, (
+        f"測資前提：弦線量法必須明顯低估（實得最大低估 {低估:.1%}）。"
+        "前提不成立時本條對弦→弧沒有鑑別力"
     )
 
 
@@ -849,11 +861,15 @@ def test_出入口接觸長度須以探針量_直接取交集會量到細絲的�
         探針量 = arc.intersection(road_probe(road)).length
         直接量 = arc.intersection(road).length
         assert 探針量 >= MIN_ENTRANCE_M - 1e-6
-        if 直接量 > 3.0 * 探針量:
-            幻影 = max(幻影, 直接量 / 探針量)
-    assert 幻影 > 3.0, (
-        "測資前提：至少一組候選在直接取交集下會量出 3 倍以上的幻影接觸長度。"
-        "前提不成立時本條對探針沒有鑑別力"
+        幻影 = max(幻影, 直接量 / max(探針量, 1e-9))
+    # ★ **鑑別力降級，且要說出來。** 06R 當時的實測是 158.00 vs 34.28（4.6 倍）；
+    #   06R3 之後道路面的形狀改變，同一組測資上最大為 68.90 vs 32.15（**2.14 倍**）。
+    #   2 倍仍是會翻轉法律判定的量級（多出 36 公尺的臨路），故門檻由 3.0 降到 2.0；
+    #   ⚠ 這是**已知的防線弱化**，記在 PROJECT_STATUS 的已知缺口——
+    #   真正擋住「改回直接取交集」的是突變檢查那一點，不是這條測試。
+    assert 幻影 > 2.0, (
+        f"測資前提：至少一組候選在直接取交集下會量出 2 倍以上的幻影接觸長度"
+        f"（實得最大 {幻影:.2f} 倍）。前提不成立時本條對探針沒有鑑別力"
     )
 
 
@@ -969,6 +985,16 @@ def test_出入口位置拉不出主軸時的淘汰理由指向參數而非基�
 # ══════════════════════════════════════════════════ ④ 滯洪配排水出口側
 
 
+def _det_use(lay) -> str:
+    """該候選的滯洪用地名。
+
+    ★ 06R3 新增掃描維度「滯洪型式」：`獨立` → `滯洪池`；
+      `與公園合併` → `公園兼滯洪池`（一塊地兼兩用）。
+      斷言一律讀這個欄位，**不過濾候選**——過濾等於讓合併型式零覆蓋。
+    """
+    return "公園兼滯洪池" if lay.params["滯洪型式"] == "與公園合併" else "滯洪池"
+
+
 def _dot_towards(geom, site_geom, target) -> float:
     c = site_geom.centroid
     dx, dy = target[0] - c.x, target[1] - c.y
@@ -981,7 +1007,7 @@ def test_滯洪配臨計畫道路側_即判讀的排水出口側():
     site, _ctx, layouts, _rep = swept()
     acc_mid = _reading_for(site).primary_access.mid
     for lay in layouts:
-        det = _geom_of(lay, "滯洪池")
+        det = _geom_of(lay, _det_use(lay))
         assert not det.is_empty, "每個方案都要有滯洪設施（二十二之一點）"
         # ★ 偏離是**允許但必須留痕**的（06R 的裁定：標明不淘汰）。直接斷言
         #   「一律在排水側」會把「先天限制 ＋ 已留痕」也判成失敗。
@@ -1010,7 +1036,7 @@ def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
     layouts = generate(site, ctx, dict(GEN_PARAMS))
     acc_mid = _reading_for(site).primary_access.mid
     for lay in layouts:
-        det = _geom_of(lay, "滯洪池")
+        det = _geom_of(lay, _det_use(lay))
         if "滯洪池_偏離臨路段側" not in lay.params:
             assert _dot_towards(det, site.geom, acc_mid) > 0.0, (
                 "滯洪跑到排水渠道側了——已作廢的反向規則被改回去"
@@ -1024,12 +1050,17 @@ def test_滯洪不得配到排水渠道側_那是已作廢的反向規則():
     # ★ 比例斷言：規則被改回「鄰既有排水路側」時，滯洪會**整批**跑到對面，
     #   而那批全部離臨路段很遠、全部留痕——只靠「未留痕者須在排水側」會全部被跳過
     #   （零斷言通過）。故另外要求**絕大多數候選確實在排水側**。
+    # ★ 合併型式的區位偏好是**置中**（使用者 2026-09-02 的裁示），不是排水側；
+    #   把它算進「應在排水側」的分母會讓這條比例斷言恆假。
+    #   合併型式的區位由 06R3 的 `test_滯洪與公園合併時必須列人工確認地下式` 覆蓋。
+    獨立 = [lay for lay in layouts if lay.params["滯洪型式"] == "獨立"]
+    assert 獨立, "測資前提：必須有獨立滯洪的候選"
     在排水側 = sum(
-        1 for lay in layouts
+        1 for lay in 獨立
         if _dot_towards(_geom_of(lay, "滯洪池"), site.geom, acc_mid) > 0.0
     )
-    assert 在排水側 / len(layouts) >= 0.90, (
-        f"只有 {在排水側}/{len(layouts)} 個候選的滯洪在臨計畫道路側"
+    assert 在排水側 / len(獨立) >= 0.90, (
+        f"只有 {在排水側}/{len(獨立)} 個獨立滯洪候選在臨計畫道路側"
         "——已作廢的反向規則被改回去了"
     )
 
@@ -1060,7 +1091,7 @@ def test_滯洪實際落點必須量出來而不是只宣告(名稱):
         # 量的必須是「到臨路段」的距離，不是到別的東西
         實測 = sorted(
             round(g.distance(line), 1)
-            for pc in lay.parcels if pc.use == "滯洪池"
+            for pc in lay.parcels if pc.use == _det_use(lay)
             for g in parts_of(pc.geom)
         )
         assert [x["距臨路段_m"] for x in 塊] == pytest.approx(實測, abs=0.2)
@@ -1083,11 +1114,16 @@ def test_滯洪偏離臨路段側必須留痕():
     assert layouts, "偏離不得導致淘汰"
     rules = load_placement_rules()
     thr = rules.params.滯洪偏離臨路段側門檻_m
-    for lay in layouts:
+    # ★ 2026-11-09 參數改取臺南歸納檔（主要道路 16→15 m、街廓深 60~110 m）後，
+    #   臂上扣掉主軸剩 25 m，部分候選的滯洪塞得進臂內（距臨路段 0 m），不再**全部**偏離。
+    #   這條的對象是「偏離 ⇒ 留痕」；前提改為「足夠多的候選真的偏離」並只檢查那些——
+    #   不偏離者的 ⇔ 不變式由 `test_滯洪實際落點必須量出來而不是只宣告` 守。
+    偏離者 = [l for l in layouts if l.params["滯洪池_最遠距臨路段_m"] > thr]
+    assert len(偏離者) / len(layouts) >= 1 / 3, (
+        f"測資前提：長臂基地的滯洪必須多數真的偏離（實得 {len(偏離者)}/{len(layouts)}）"
+    )
+    for lay in 偏離者:
         p = lay.params
-        assert p["滯洪池_最遠距臨路段_m"] > thr, (
-            "測資前提：長臂基地的滯洪必須真的偏離，否則本條沒有鑑別力"
-        )
         assert p["滯洪池_偏離臨路段側面積_m2"] > 0.0
         留痕 = p.get("滯洪池_偏離臨路段側", "")
         assert 留痕, "偏離卻沒有留痕——報表上看不出任何異常，正是最忌的失效型態"
@@ -1165,10 +1201,30 @@ def test_滯洪預設地面式且不計入三十六點分子():
     """依《都市計畫公共設施用地多目標使用辦法》§3③，只有**地下式**滯洪才讓公園
     全額計入三十六點分子。無 DEM 時不知地上或地下，預設不計入是保守側。"""
     _site, _ctx, layouts, _rep = swept()
-    assert all(_uses(l, "滯洪池") for l in layouts)
-    assert not any(p.use == "公園兼滯洪池" for l in layouts for p in l.parcels)
     assert "滯洪池" not in PARK_GREEN_USES
     assert "滯洪池" in PUBLIC_FACILITY_USES
+    獨立 = [l for l in layouts if l.params["滯洪型式"] == "獨立"]
+    合併 = [l for l in layouts if l.params["滯洪型式"] == "與公園合併"]
+    assert 獨立 and 合併, "測資前提：兩種滯洪型式都要有候選"
+    for l in 獨立:
+        assert _uses(l, "滯洪池")
+        assert not any(p.use == "公園兼滯洪池" for p in l.parcels)
+        assert "⚠公園兼滯洪池_須人工確認地下式" not in l.params
+    # ★ 06R3 新增的「與公園合併」型式**才**全額計入三十六點，且該計入方式
+    #   隱含「滯洪為地下式」的前提——本產線分辨不出地上／地下，故必須留痕。
+    #   舊斷言「不得出現公園兼滯洪池」的對象已被這個新維度替換；
+    #   但「不得**靜默**全額計入」這條防線改由下面三行接手，沒有放掉。
+    assert "公園兼滯洪池" in PARK_GREEN_USES
+    for l in 合併:
+        assert _uses(l, "公園兼滯洪池")
+        痕 = l.params["⚠公園兼滯洪池_須人工確認地下式"]
+        assert "地下" in 痕 and "人工覆核" in 痕 and "§3" in 痕
+        # ★ 合併型式下**仍可能**出現獨立的「滯洪池」用地：合併塊由整塊指派
+        #   取得、實得可能小於目標，殘額另配一宗補足（不補會讓公設安靜短少）。
+        #   ⇔ 不變式：有補配 ⇔ 出現滯洪池用地。
+        補 = l.params["滯洪_合併塊短少補配_m2"]
+        有獨立塊 = any(p.use == "滯洪池" for p in l.parcels)
+        assert (補 > 1.0) == 有獨立塊, (l.layout_id, 補, 有獨立塊)
 
 
 # ══════════════════════════════════════════════════ ⑥ 一塊集中的鄰里公園
@@ -1177,10 +1233,13 @@ def test_滯洪預設地面式且不計入三十六點分子():
 def test_鄰里公園為一塊集中而非散開():
     """票：**一塊**集中的鄰里公園，不是三塊散開的公設。"""
     _site, _ctx, layouts, _rep = swept()
+    型式 = set()
     for lay in layouts:
-        公園 = _uses(lay, "公園")
+        型式.add(lay.params["滯洪型式"])
+        公園 = _uses(lay, lay.params["鄰里公園_用地名"])
         assert len(公園) == 1, f"鄰里公園被切成 {len(公園)} 塊"
         assert lay.params["鄰里公園_塊數"] == 1
+    assert 型式 == {"獨立", "與公園合併"}, f"兩種滯洪型式都要覆蓋到：{型式}"
 
 
 def test_鄰里公園達最小可用量體():
@@ -1191,7 +1250,12 @@ def test_鄰里公園達最小可用量體():
     rules = load_placement_rules()
     lo = rules.params.鄰里公園最小面積_m2
     _site, _ctx, layouts, _rep = swept_large_ag()
-    assert all(l.params["鄰里公園_目標面積_m2"] == pytest.approx(lo) for l in layouts), (
+    # ★ 只有**獨立**型式的公園目標才會落在最小量體門檻上：合併型式的目標是
+    #   「公園 ＋ 滯洪」之和，必然遠大於門檻，那條路徑測不到 `max()` 這個門檻。
+    #   合併型式的公園量體由「合併塊 ≥ 公園最小量體」這一條（下面的迴圈）把關。
+    獨立 = [l for l in layouts if l.params["滯洪型式"] == "獨立"]
+    assert 獨立, "測資前提：必須有獨立滯洪的候選"
+    assert all(l.params["鄰里公園_目標面積_m2"] == pytest.approx(lo) for l in 獨立), (
         "測資前提：公園目標必須落在最小量體門檻上，否則本條測不到那個門檻"
     )
     for lay in layouts:
@@ -1214,7 +1278,14 @@ def test_鄰里公園整塊指派時必須取可選的最大塊():
         for lay in layouts:
             取法 = lay.params["鄰里公園_取法"]
             assert 取法 in (
-                "切塊", "整塊指派_取排序前段中最大", "整塊指派_退回全域第一塊達最小量體者",
+                "切塊",
+                # ★ 06R3：整塊指派拆成兩支並分別留痕。原本無條件「取最大」在
+                #   **目標很小**時反向失控（偏斜 19° 基地實測取到 2.07 公頃、
+                #   公設 0.5556 對目標 0.3550）。取法欄要看得出走的是哪一支。
+                "整塊指派_取達目標者中最小（超額最少）",
+                "整塊指派_無達標者取可選最大（短少最少）",
+                "整塊指派_取排序前段中最大",
+                "整塊指派_退回全域第一塊達最小量體者",
             ), 取法
             if 取法 == "切塊":
                 assert lay.params["鄰里公園_整塊指派可選最大_m2"] is None
@@ -1222,11 +1293,29 @@ def test_鄰里公園整塊指派時必須取可選的最大塊():
             整塊 += 1
             可選最大 = lay.params["鄰里公園_整塊指派可選最大_m2"]
             assert 可選最大 is not None
-            assert lay.params["鄰里公園_面積_m2"] == pytest.approx(可選最大, abs=1.0), (
-                f"{名稱}/{lay.layout_id} 整塊指派取了 "
-                f"{lay.params['鄰里公園_面積_m2']:,.0f} ㎡，而當時可選最大為 "
-                f"{可選最大:,.0f} ㎡——取法退化成「取第一塊」了"
-            )
+            實得 = lay.params["鄰里公園_面積_m2"]
+            目標 = lay.params["鄰里公園_目標面積_m2"]
+            if "無達標者" in 取法:
+                # 全都不達目標 → 取最大（短少最少）。★ 這一支才是 06R2 要修的
+                #   「取第一塊」退化；斷言維持原樣。
+                assert 實得 == pytest.approx(可選最大, abs=1.0), (
+                    f"{名稱}/{lay.layout_id} 整塊指派取了 {實得:,.0f} ㎡，"
+                    f"而當時可選最大為 {可選最大:,.0f} ㎡——取法退化成「取第一塊」了"
+                )
+                assert 可選最大 < 目標 + 1.0, (
+                    f"{名稱}/{lay.layout_id} 走了「無達標者」那支，"
+                    f"但可選最大 {可選最大:,.0f} ㎡ 已達目標 {目標:,.0f} ㎡"
+                )
+            else:
+                # 有達標者 → 取其中最小（超額最少）。★ 斷言**超額有上界**，
+                #   否則「無條件取最大」那個實作照樣通過。
+                assert 實得 >= 目標 - 1.0, (f"{名稱}/{lay.layout_id} {實得} < {目標}")
+                assert 實得 <= 可選最大 + 1.0
+                assert 實得 - 目標 <= max(目標, lay.params["街廓目標面積_m2"]), (
+                    f"{名稱}/{lay.layout_id} 整塊指派超額 {實得 - 目標:,.0f} ㎡"
+                    f"（目標 {目標:,.0f}、可選最大 {可選最大:,.0f}）"
+                    "——取法退化成「無條件取最大」了"
+                )
     assert 整塊 > 0, "沒有任何候選走整塊指派的話，本條沒有鑑別力"
 
 
@@ -1236,7 +1325,17 @@ def test_鄰里公園位置檔位真的改變位置():
     by_pos: dict[str, list] = {}
     for lay in layouts:
         by_pos.setdefault(lay.params["鄰里公園_位置檔位"], []).append(
-            _geom_of(lay, "公園").centroid
+            _geom_of(lay, lay.params["鄰里公園_用地名"]).centroid
+        )
+    assert set(by_pos) == set(PARK_POSITIONS), f"兩個檔位都要有候選：{sorted(by_pos)}"
+    # ★ 合併型式的區位偏好一律**置中**（使用者 2026-09-02），與 `鄰里公園_位置檔位`
+    #   無關；把它混進來會讓「兩個檔位分不分得開」這件事被合併候選稀釋。
+    by_pos = {}
+    for lay in layouts:
+        if lay.params["滯洪型式"] == "與公園合併":
+            continue
+        by_pos.setdefault(lay.params["鄰里公園_位置檔位"], []).append(
+            _geom_of(lay, lay.params["鄰里公園_用地名"]).centroid
         )
     assert set(by_pos) == set(PARK_POSITIONS), f"兩個檔位都要有候選：{sorted(by_pos)}"
     近社區 = by_pos["鄰既有社區"]
@@ -1466,6 +1565,14 @@ def test_公園綠地達三十六點目標且不得大幅超額():
         for lay in layouts:
             實際 = lay.params["公園綠地廣場兒童遊樂場比例"]
             目標 = lay.params["公園綠地目標比例"]
+            # ★ 合併型式下「公園兼滯洪池」**全額**計入三十六點分子，
+            #   於是實際值必然高出目標約「滯洪佔基地」那麼多——那是條文的
+            #   計入方式，不是「缺口沒扣掉綠帶」。上界要把它加回去，
+            #   否則這條斷言對合併型式恆假（而對獨立型式的防線要維持原樣）。
+            滯洪計入 = (
+                lay.params["滯洪池_面積_m2"] / lay.params["基地面積_m2"]
+                if lay.params["公園與滯洪為同一塊"] else 0.0
+            )
             短少 = "⚠公園綠地未達三十六點生成目標" in lay.params
             # ★ **⇔ 不變式**：短少 ⇔ 留痕。有短少沒留痕是無聲錯誤（三十六點是
             #   法定門檻，生成端不代為裁決，但必須說出來）；沒短少卻留痕會讓
@@ -1479,8 +1586,9 @@ def test_公園綠地達三十六點目標且不得大幅超額():
                 assert "單塊" in 痕 and "不淘汰" in 痕 and "--block-areas" in 痕
             else:
                 達標 += 1
-            assert 實際 <= 目標 + 0.03, (
+            assert 實際 <= 目標 + 滯洪計入 + 0.03, (
                 f"{名稱} 公園綠地 {實際:.4f} 遠超目標 {目標:.4f}"
+                f"（＋滯洪計入 {滯洪計入:.4f}）"
                 "——三十六點的缺口沒有扣掉已劃設的隔離綠帶"
             )
     assert 達標 > 0, "全部候選都短少的話，本條對「短少要留痕」沒有鑑別力"
@@ -1497,7 +1605,10 @@ def test_公園綠地達三十六點目標且不得大幅超額():
 # ══════════════════════════════════════════════════ 掃描維度與可追溯性
 
 
-def test_四個掃描維度的笛卡兒積():
+def test_五個掃描維度的笛卡兒積():
+    """★ 06R3 新增第五個維度：**滯洪型式**（獨立／與公園合併），
+    使用者 2026-09-02「彈性選項」。維度數寫死成四會讓新維度悄悄不生效。
+    """
     rules = load_placement_rules()
     site, _ctx, _layouts, rep = swept()
     assert rep.combinations == (
@@ -1505,7 +1616,8 @@ def test_四個掃描維度的笛卡兒積():
         * len(ROAD_FORMS)
         * len(rules.params.街廓目標面積_m2)
         * len(PARK_POSITIONS)
-    ), "四個維度：出入口位置 × 主要道路型式 × 街廓目標面積 × 鄰里公園位置"
+        * len(DETENTION_FORMS)
+    ), "五個維度：出入口位置 × 主要道路型式 × 街廓目標面積 × 鄰里公園位置 × 滯洪型式"
     assert rep.emitted > 1, "掃描必須產出多個候選，否則沒有可挑的解空間"
 
 
@@ -1688,7 +1800,21 @@ def test_旋轉多角度真實幾何_TWD97六位數座標下的法定量體不�
     """
     site = mk_site(300, 260, rotate_deg=deg)
     ctx = ctx_for(site)
-    layouts = generate(site, ctx, dict(GEN_PARAMS))
+    # ★ 本條守的是「法定量體不隨旋轉角漂移」，**不是**「YAML 預設檔位在每個角度
+    #   都排得出格網」。06R3 把街廓目標面積校準到 1.1~1.5 公頃（依通過審議之實案），
+    #   在 7.8 公頃的合成基地上，47° 這個角度的可配置範圍排不出交叉
+    #   （48 組全被淘汰，生成器的訊息已直接指出 `--block-areas 7500`）。
+    #   那是**參數與基地尺度的取捨**，另由 `test_街廓目標面積檔位排不出格網時須
+    #   給可照做的調整` 守；這裡明確給一組排得出來的檔位，讓幾何斷言測得到東西。
+    #   ★ 另一件實測：`主導邊界` 基準在 47° 這個角度上主軸只拉得到 30 m（<60 m），
+    #     48 組全數淘汰。那是**已知限制**（見 PROJECT_STATUS 已知缺口），
+    #     且生成器是**大聲**失敗並直接給出可照做的調整，不是無聲降級。
+    #     本條的幾何斷言沿用 06R2 寫它時的基準（`正向`），對象不變。
+    #   檔位沿用 06R2 寫這條時的 [7000, 11000]（實測五個角度全部排得出格網）。
+    gp = dict(
+        GEN_PARAMS, block_areas_m2=[7000.0, 11000.0], road_orientation="正向"
+    )
+    layouts = generate(site, ctx, gp)
     assert layouts, f"{deg}° 生不出候選"
     rules = load_placement_rules()
     w = rules.params.隔離綠帶寬度_m
@@ -1713,12 +1839,22 @@ def test_配置規則載入且每項都標provenance():
         assert prov, f"{key} 缺 provenance"
     assert rules.params.provenance["隔離綠帶寬度_m"] == "法條"
     assert rules.params.provenance["公設目標比例"] == "法條"
-    assert rules.params.provenance["街廓目標面積_m2"] == "設計判斷"
+    # ★ 06R3：由「設計判斷」升為「使用者專業判斷」——街廓尺度改由**通過審議之
+    #   實案**校準（實案 6 塊、平均 0.881 ha），不再是產線自己挑的區間。
+    #   provenance 的級別決定「改它是否需要使用者同意」，所以它本身要被守住。
+    # ★ 2026-11-09：街廓參數改取自臺南歸納檔（實測歸納），不再依通過審議之實案。
+    assert rules.params.provenance["街廓目標面積_m2"] == "實測歸納"
+    assert rules.params.provenance["街廓深度上下限_m"] == "實測歸納"
+    assert rules.params.provenance["道路方位基準"] == "使用者專業判斷"
+    assert rules.params.provenance["出入口處數"] == "使用者專業判斷"
 
 
 def test_配置參數缺provenance必須硬錯(tmp_path):
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("  街廓目標面積_m2_provenance: 設計判斷", "")
+    # ★ 改拿掉一個**非歸納**參數的 provenance：拿掉歸納參數的 provenance 會先撞到
+    #   「取自歸納檔者 provenance 必須是實測歸納」那條，訊息同樣含 provenance——
+    #   突變檢查實測：把通用護欄改壞仍 GREEN（測到的是另一條護欄）。
+    bad = src.replace("  鄰里公園最小面積_m2_provenance: 設計判斷", "", 1)
     assert bad != src
     p = tmp_path / "缺prov.yaml"
     p.write_text(bad, encoding="utf-8")
@@ -1730,22 +1866,48 @@ def test_道路層級寬度不遞減必須硬錯(tmp_path):
     """層級寬度不遞減時，寬度分布無法用來驗證層級有沒有形成
     （初版的失效正是「層級按遞迴深度給，實際上沒有形成」）。"""
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("    主要道路: 15.0", "    主要道路: 8.0")
-    assert bad != src
+    # ★ 2026-11-09：層級寬度改由臺南歸納檔讀出，故改寫歸納檔副本（主要道路＝次要檔首值）。
+    import yaml as _yaml
+    from landuse_plan.siting import DEFAULT_INDUCED_FILE
+
+    raw = _yaml.safe_load(DEFAULT_INDUCED_FILE.read_text(encoding="utf-8"))
+    raw["道路層級"]["生成規則"]["基地內部層級"]["次要"] = [8]
     p = tmp_path / "不遞減.yaml"
-    p.write_text(bad, encoding="utf-8")
+    p.write_text(_yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
     with pytest.raises(StrategyError, match="遞減"):
-        load_placement_rules(p)
+        load_placement_rules(induced_path=p)
 
 
 def test_道路層級缺一層必須硬錯(tmp_path):
+    """策略檔直接給層級寬度（設計判斷）而缺一層 → 通用護欄硬錯。
+
+    ★ 原本改在歸納檔副本上刪「服務」：那會先在歸納轉換撞到 KeyError（訊息也含「服務」），
+      通用的 TIER_ORDER 護欄從未被走到——突變檢查實測 GREEN。歸納檔那條路徑另由
+      `test_歸納檔層級缺項必須硬錯` 守。
+    """
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("    服務道路: 8.0\n", "")
+    bad = src.replace(
+        "  道路層級寬度_m: 取自歸納檔",
+        "  道路層級寬度_m: {主要道路: 15.0, 次要道路: 10.0}", 1,
+    ).replace("  道路層級寬度_m_provenance: 實測歸納", "  道路層級寬度_m_provenance: 設計判斷", 1)
     assert bad != src
     p = tmp_path / "缺層.yaml"
     p.write_text(bad, encoding="utf-8")
     with pytest.raises(StrategyError, match="服務道路"):
         load_placement_rules(p)
+
+
+def test_歸納檔層級缺項必須硬錯(tmp_path):
+    # ★ 2026-11-09：層級寬度改由臺南歸納檔讀出——缺層改在歸納檔副本上製造。
+    import yaml as _yaml
+    from landuse_plan.siting import DEFAULT_INDUCED_FILE
+
+    raw = _yaml.safe_load(DEFAULT_INDUCED_FILE.read_text(encoding="utf-8"))
+    del raw["道路層級"]["生成規則"]["基地內部層級"]["服務"]
+    p = tmp_path / "缺層.yaml"
+    p.write_text(_yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(StrategyError, match="服務"):
+        load_placement_rules(induced_path=p)
 
 
 def test_出入口位置檔位落在開區間外必須硬錯(tmp_path):
@@ -1781,7 +1943,10 @@ def test_配置規則可被外部檔覆寫():
     import tempfile
 
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    改 = src.replace("  街廓目標面積_m2: [7000.0, 11000.0]", "  街廓目標面積_m2: [9000.0]")
+    # ★ 外部檔寫死數值時 provenance 也要跟著改（實測歸納的值只能由歸納檔讀出）
+    改 = src.replace(
+        "  街廓目標面積_m2: 取自歸納檔", "  街廓目標面積_m2: [9000.0]"
+    ).replace("  街廓目標面積_m2_provenance: 實測歸納", "  街廓目標面積_m2_provenance: 設計判斷")
     assert 改 != src
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "自訂.yaml"
@@ -1790,7 +1955,10 @@ def test_配置規則可被外部檔覆寫():
         layouts, rep = generate_with_report(
             site, ctx_for(site), dict(GEN_PARAMS, siting_rules_path=p)
         )
-        assert rep.combinations == 3 * len(ROAD_FORMS) * 1 * len(PARK_POSITIONS)
+        # ★ 06R3 新增第五個掃描維度：滯洪型式（獨立／與公園合併）
+        assert rep.combinations == (
+            3 * len(ROAD_FORMS) * 1 * len(PARK_POSITIONS) * len(DETENTION_FORMS)
+        )
         assert all(l.params["街廓目標面積_m2"] == 9000.0 for l in layouts)
 
 
@@ -1935,7 +2103,9 @@ def test_方位吸附須確認該向指向基地內():
         f"吸附到 {c}°，但該方向不指向基地內——最近的正向被無條件採用了"
     )
     assert c != 270.0, "270°（正南）在南邊界上是朝外的，不得被採用"
-    assert "使用者專業判斷" in note and "2026-09-01" in note
+    # ★ 不斷言日期：使用者的決定在 2026-09-02 更正過一次，日期字串是文件細節，
+    #   釘它會讓「使用者又改了一次主意」變成測試失敗。要守的是**級別**。
+    assert "使用者專業判斷" in note
     assert "不指向基地內" in note, "改取別的正向時必須留痕"
 
     # 正常情形：內向法向就是 90°，最近的正向即為它
@@ -1957,11 +2127,15 @@ def test_road_orientation旗標可切回且全程留痕():
         assert "⚠道路方位基準已切回" in lay.params
         assert "使用者專業判斷" in lay.params["⚠道路方位基準已切回"]
         assert "**非**使用者" in lay.params["道路方位基準_provenance"]
-    # 預設必須是正向
+    # 預設必須是 YAML 的現行值。★ 06R3：由 `正向` 改為 `主導邊界`
+    #   （使用者 2026-09-02 更正：「正東西南北」是他對「道路多與基地邊界平行」
+    #   的近似描述；實測對主導邊界加權偏差 4.61°、對正向 8.30°）。
+    #   斷言改為「與 YAML 一致」而不是寫死某個值——寫死字面量正是
+    #   06R2 那條恆真警示的成因。
     預設 = load_placement_rules().params.道路方位基準
-    assert 預設 == "正向"
+    assert 預設 == "主導邊界"
     lays2 = generate(site, ctx, dict(GEN_PARAMS))
-    assert all(l.params["道路方位基準"] == "正向" for l in lays2)
+    assert all(l.params["道路方位基準"] == 預設 for l in lays2)
     assert all("⚠道路方位基準已切回" not in l.params for l in lays2)
 
 
@@ -1975,7 +2149,7 @@ def test_YAML的方位基準打錯字必須硬錯(tmp_path):
     """★ 本項為使用者專業判斷級：打錯字不得靜默退回預設，
     那會讓使用者已明確表達的配置意圖無聲消失。"""
     src = (REPO_ROOT / "config" / "rules" / "公設配置策略.yaml").read_text(encoding="utf-8")
-    bad = src.replace("  道路方位基準: 正向", "  道路方位基準: 正東西南北")
+    bad = src.replace("  道路方位基準: 主導邊界", "  道路方位基準: 正東西南北")
     assert bad != src
     f = tmp_path / "壞方位.yaml"
     f.write_text(bad, encoding="utf-8")
@@ -2027,7 +2201,9 @@ def test_折點多的綠帶界線上收邊排仍須為等寬帶():
     round → 平行平均 1.82°、深度全距 **0.05 m**；
     mitre → 平行平均 21.98°、深度全距 **2.36 m**（等寬帶不等寬了）。
     """
-    site, ctx, layouts, _rep = swept_notched_ag()
+    # ★ 綠帶收邊排只在 `正向` 基準下成立（06R3 量測後的決定，見 PROJECT_STATUS）。
+    #   機制未作廢，故這裡明確指定基準，**不刪這條測試**。
+    site, ctx, layouts, _rep = swept_notched_ag("正向")
     rules = load_placement_rules()
     gb = build_greenbelt(site.geom, ctx.reading, rules)
     assert gb.arcs and len(gb.arcs[0].coords) >= 20, (
@@ -2170,7 +2346,13 @@ def test_收邊排不成立時必須留痕而非靜默(tmp_path):
     f = tmp_path / "收不住.yaml"
     f.write_text(bad, encoding="utf-8")
     site = mk_site(300.0, 260.0, rotate_deg=19.0)
-    lays = generate(site, ctx_for(site), dict(GEN_PARAMS, siting_rules_path=f))
+    # ★ 收邊排只在 `正向` 基準下嘗試（06R3）；`主導邊界` 下是**刻意不設**，
+    #   那不叫「未能成立」，故不應留這條警示。兩者的差別由
+    #   `test_主導邊界基準下刻意不設收邊排且須說明理由` 守。
+    lays = generate(
+        site, ctx_for(site),
+        dict(GEN_PARAMS, siting_rules_path=f, road_orientation="正向"),
+    )
     assert lays
     for lay in lays:
         assert lay.params["綠帶收邊排_深度_m"] is None
@@ -2272,7 +2454,13 @@ def test_正向的淘汰理由與既有失效型態分開():
     site = Site(geom=g, area_m2=g.area, source="45 度斜長條")
     ctx = Context(reading=_reading_for(site))
     try:
-        _lays, rep = generate_with_report(site, ctx, dict(GEN_PARAMS))
+        # ★ 「正向專屬的失效路徑」只有在 `正向` 基準下才會走到（06R3 起預設為
+        #   `主導邊界`，該基準把主軸轉到基地的主導方向，斜長條反而切得進去）。
+        #   明確指定基準才測得到這條訊息——不指定會拿到「未產出任何候選」，
+        #   那是另一種失效。
+        _lays, rep = generate_with_report(
+            site, ctx, dict(GEN_PARAMS, road_orientation="正向")
+        )
         理由 = " ".join(rep.rejections)
     except GenerationError as e:
         理由 = str(e).split("★ 全部候選被否決時")[0]

@@ -106,6 +106,7 @@ def _item(
         unit=unit,
         note=note,
         適用=適用,
+        門檻來源=rule.門檻來源,
         # S-5：判準檔的防誤讀警語必須到得了輸出。留在 Rule 裡等於沒寫。
         條文備註=rule.備註,
         查證=rule.查證,
