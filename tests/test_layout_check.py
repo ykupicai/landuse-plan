@@ -38,11 +38,17 @@ def _get(checks, item):
     return hit[0]
 
 
+def _ring(site, w=12):
+    """基地四周的既有道路。"""
+    return site.convex_hull.buffer(w, join_style=2).difference(site.convex_hull)
+
+
 @pytest.mark.parametrize("deg", ANGLES)
 def test_完整配置全部通過(deg):
-    checks = check_layout(*_layout(deg), FULL)
+    lay = _layout(deg)
+    checks = check_layout(*lay, FULL, existing_roads=_ring(lay[0]), buildings=Polygon())
     assert {c.status for c in checks} == {PASS}, to_text(checks)
-    assert {"停車需求", "公園類占比", "公園類總量", "道路垂直", "鄰嫌惡設施_清潔隊", "住宅街廓第3塊"} <= {c.item for c in checks}
+    assert {"停車需求", "公園類占比", "公園類總量", "道路垂直", "鄰嫌惡設施_清潔隊", "住宅街廓第3塊", "路端", "公園臨路比第1處", "停車場臨路比第1處", "住宅離路距離", "公設壓到建物"} <= {c.item for c in checks}
 
 
 @pytest.mark.parametrize("deg", ANGLES)
@@ -167,3 +173,122 @@ def test_文字輸出警示排最前():
     lines = to_text(check_layout(*_layout(shear=10), CaseInputs(shortages=()))).splitlines()
     assert lines[0].startswith("[警示] 道路垂直")
     assert lines[-1].startswith("[通過]")
+
+
+# ── 路端、臨路比、住宅離路、壓到建物（2026-12-31，待辦 B4）──
+
+
+def _strip(*roads, w=200, h=100):
+    """w×h 基地，放指定的路，其餘住宅。"""
+    site = box(0, 0, w, h)
+    road = unary_union(roads).intersection(site)
+    return site, {"道路": road, "住宅": site.difference(road)}
+
+
+def _gaps(site, uses, existing, deg=0.0):
+    f = measure(_put(site, deg), {k: _put(g, deg) for k, g in uses.items()}, {}, existing_roads=_put(existing, deg))
+    return sorted(round(min(g[2], 999)) for g in f.road_end_gaps)
+
+
+@pytest.mark.parametrize("deg", ANGLES)
+def test_路端逐端量_沒接到的列警示並給位置(deg):
+    west = box(-10, -50, 0, 150)
+    site, uses = _strip(box(0, 45, 150, 55))
+    assert _gaps(site, uses, west, deg) == [0, 150]  # 東端停在街廓中間
+    u = {k: _put(g, deg) for k, g in uses.items()}
+    c = _get(check_layout(_put(site, deg), u, {}, FULL, existing_roads=_put(west, deg)), "路端")
+    tip = _put(box(150, 50, 150.01, 50.01), deg).centroid
+    assert c.status == WARN and f"({tip.x:.0f}, {tip.y:.0f})" in c.detail and "2 個路端中 1 個" in c.detail
+    both = unary_union([west, box(200, -50, 210, 150)])
+    site, uses = _strip(box(0, 45, 200, 55))
+    assert _gaps(site, uses, both, deg) == [0, 0]
+    assert _gaps(site, uses, Polygon(), deg) == [999, 999]  # 查過確定沒有既有道路：兩端都是斷頭
+
+
+def test_沿基地邊界的道路不誤報成斷頭():
+    north = box(-20, 100, 220, 112)
+    l_shape = _strip(box(0, 0, 10, 100), box(0, 0, 200, 10), box(190, 0, 200, 100))  # 沿西、南、東界繞行，接回北側
+    assert _gaps(*l_shape, north) == [0, 0]
+    loop = _strip(box(0, 0, 200, 100).difference(box(10, 10, 190, 90)))
+    assert _gaps(*loop, north) == []
+    along = _strip(box(0, 90, 200, 100))  # 整條貼著既有道路
+    assert _gaps(*along, north) == [0, 0]
+
+
+def test_路端_斜邊界與截角與迴車道與環路內的盡頭():
+    site = Polygon([(0, 0), (250, 0), (150, 100), (0, 100)])  # 東界 45 度
+    road = box(0, 45, 250, 55).intersection(site)
+    assert _gaps(site, {"道路": road, "住宅": site.difference(road)}, box(-10, -50, 0, 150)) == [0, 195]
+    flare = Polygon([(190, 45), (200, 40), (200, 60), (190, 55)])
+    assert _gaps(*_strip(box(0, 45, 200, 55), flare), box(200, -50, 210, 150)) == [0, 200]
+    bulb = box(150, 50, 150.01, 50.01).centroid.buffer(9)
+    got = _gaps(*_strip(box(0, 45, 150, 55), bulb), box(-10, -50, 0, 150))
+    assert len(got) == 2 and got[0] == 0 and got[1] >= 140  # 迴車道只算一處
+    # 短的 L 形支路：外側 30 m 的路緣兩端也都是凸角，但往內只有路寬，不是路端
+    site, uses = _strip(box(100, 0, 110, 60), box(100, 50, 130, 60))
+    ends = measure(site, uses, {}, existing_roads=box(0, -10, 200, 0)).road_end_gaps
+    assert sorted((round(x), round(y)) for x, y, _ in ends) == [(105, 0), (130, 55)]
+    ring = box(0, 0, 200, 100).difference(box(10, 10, 190, 90))
+    assert len(_gaps(*_strip(ring, box(100, 5, 110, 60)), box(-10, -50, 0, 150))) == 1
+
+
+@pytest.mark.parametrize("deg", ANGLES)
+def test_臨路比計入區內與區外道路_細絲不算(deg):
+    site = box(0, 0, 200, 100)
+    road = box(95, 0, 105, 100)
+    park, lot = box(0, 0, 95, 100), box(105, 0, 145, 40)
+    uses = {"道路": road, "公園": park, "停車場": lot}
+    uses["住宅"] = site.difference(unary_union(list(uses.values())))
+    south = box(-20, -12, 220, 0)
+
+    def got(existing, u=uses):
+        return measure(_put(site, deg), {k: _put(g, deg) for k, g in u.items()}, {}, existing_roads=_put(existing, deg)).frontage
+
+    assert got(Polygon())["公園"][0] == pytest.approx(100 / 390, abs=0.005)
+    assert got(south)["公園"][0] == pytest.approx(195 / 390, abs=0.005)
+    assert got(south)["停車場"][0] == pytest.approx(80 / 160, abs=0.01)
+    hair = box(-0.05, 0, 0, 100)  # 5 公分寬的殘片不是路
+    assert got(unary_union([south, hair]))["公園"][0] == pytest.approx(195 / 390, abs=0.005)
+
+
+def test_臨路比不足才警示():
+    site, uses, bad = _layout()
+    c = check_layout(site, uses, bad, FULL, existing_roads=Polygon())
+    assert _get(c, "停車場臨路比第1處").status == WARN  # 95×40 只有西側 40 m 臨路，15%
+    assert _get(c, "公園臨路比第1處").status == WARN
+    c = check_layout(site, uses, bad, FULL, existing_roads=_ring(site))
+    assert _get(c, "停車場臨路比第1處").status == PASS and _get(c, "公園臨路比第1處").status == PASS
+
+
+@pytest.mark.parametrize("deg", ANGLES)
+def test_住宅離路太遠的比例_距離跟著住宅型態(deg):
+    site, uses = _strip(box(0, 0, 200, 10))
+    s, u = _put(site, deg), {k: _put(g, deg) for k, g in uses.items()}
+    f = measure(s, u, {}, existing_roads=Polygon(), reach=25)
+    assert f.far_home == pytest.approx((90 - 25) / 90, abs=0.002)
+    # 街廓深 80 m、兩側臨路：最遠 40 m，集合住宅可以，透天太深
+    site, uses = _strip(box(0, 0, 200, 10), box(0, 90, 200, 100))
+    s, u = _put(site, deg), {k: _put(g, deg) for k, g in uses.items()}
+    c = {h: _get(check_layout(s, u, {}, FULL, h, existing_roads=Polygon()), "住宅離路距離") for h in ("集合住宅", "透天")}
+    assert (c["集合住宅"].status, c["透天"].status) == (PASS, WARN)
+    assert "超過 45 m" in c["集合住宅"].detail and "超過 25 m" in c["透天"].detail
+
+
+def test_公設壓到建物_保留與否未定時不判定():
+    from dataclasses import replace
+
+    site, uses, bad = _layout()
+    x, y = 166850, 2569750
+    on_road = box(x + 90, y + 20, x + 100, y + 40)  # 一半在路上、一半在住宅
+    run = lambda b, keep=None: _get(check_layout(site, uses, bad, replace(FULL, keep_buildings=keep), buildings=b), "公設壓到建物")  # noqa: E731
+    assert run(on_road).status == UNKNOWN and "保留或拆遷" in run(on_road).detail
+    assert run(on_road, True).status == WARN and "道路 100" in run(on_road, True).detail
+    assert run(on_road, False).status == PASS and "拆遷" in run(on_road, False).detail
+    assert run(box(x + 20, y + 20, x + 40, y + 40), True).status == PASS  # 只在住宅用地內，不算公設壓到
+
+
+def test_沒給道路或建物是不明不是通過():
+    checks = check_layout(*_layout(), FULL)
+    for item in ("路端", "臨路比", "住宅離路距離", "公設壓到建物"):
+        assert _get(checks, item).status == UNKNOWN
+    assert _get(check_layout(*_park(5000), FULL, existing_roads=Polygon()), "路端").status == UNKNOWN  # 沒劃道路

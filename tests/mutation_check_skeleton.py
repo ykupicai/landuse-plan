@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "landuse_plan" / "skeleton.py"
 
 CASES = {
+    "（未改動，應為 GREEN）": ("_PROBE_STEP = 2.0", "_PROBE_STEP = 2.0"),  # 這條紅，其餘的 RED 都不算數
     "不限街道寬度上限": ("_STREET_W = (3.5, 32.0)", "_STREET_W = (3.5, 9999.0)"),
     "掃描距離縮到邊界道路內": ("_PROBE_MAX = 70.0", "_PROBE_MAX = 20.0"),
     "格網角度不轉正": ("ang, o = grid_angle(site), site.centroid", "ang, o = 0.0, site.centroid"),
@@ -30,7 +31,7 @@ CASES = {
     "一律通到底": ("<= rng[1] * 1.3:", "<= -1:"),
     "不查連通": ("if any(p.distance(roads_out) > _SERVED for p in _polys(roads)):", "if False:"),
     "只用正交": ("return [(u, v) for u in axes[0] for v in axes[1]]", "return [(0.0, 0.0)]"),
-    "單一斜街也另立方位": ("if len(g) == top]", "]"),
+    "單一斜街也另立方位": ("if len(g) == top and backed(", "if backed("),
     "轉角正負號相反": ("return (a + 90) % 180 - 90", "return -((a + 90) % 180 - 90)"),
     "斜向路寬不補正": ("w = width / det", "w = width * det * det"),
     "大塊剩餘地不加重": ("15 * max(0.0, waste - 0.15)", "0"),
@@ -43,6 +44,14 @@ CASES = {
     "轉角也比間距": ("and d > 0.98 * along", ""),
     "路口過密沒接上": (" + _dense_junctions(sk.roads, s, rd, mouths)", ""),
     "路口不外擴": ("sk_roads.buffer(0.05)", "sk_roads"),
+    "延伸越過凹口": ("if p.intersection(core).length > 0.5]", "]"),
+    "延伸不設終點": ("ends[e] = reach[e]  # 伸到界外再裁", "ends[e] += -far if e == 0 else far  # 伸到界外再裁"),
+    "斜邊界不延伸": ("ends[e] = reach[e]  # 伸到界外再裁", "pass  # 伸到界外再裁"),
+    "單一斜街帶動格網": (" and backed(sum(g) / len(g))", ""),
+    "不看另一向的街道": ("for t in turns) >= 2", "for t in turns) >= 4"),
+    "少接街口不扣": ("_MISS_COST = 4.0", "_MISS_COST = 0.0"),
+    "漏接一個就扣": ("max(0.0, 1 - 2 * connected / total)", "(1 - connected / total)"),
+    "少接街口沒接上": (" + _miss_penalty(sk.connected, len(mouths0))", ""),
     "既有街口也罰": ("and not old and", "and"),
 }
 
@@ -60,7 +69,7 @@ def main() -> int:
             SRC.write_bytes(text.replace(a, b).encode("utf-8"))
             r = subprocess.run([sys.executable, "-X", "utf8", "-m", "pytest", "-qx", "-p", "no:cacheprovider", "tests/test_skeleton.py"], cwd=ROOT, capture_output=True)
             print("RED  " if r.returncode == 1 else "GREEN", name, "" if r.returncode in (0, 1) else f"(rc={r.returncode})")
-            if r.returncode != 1:
+            if r.returncode != (0 if a == b else 1):
                 alive.append(name)
     finally:
         SRC.write_bytes(orig)

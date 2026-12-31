@@ -16,6 +16,7 @@ from landuse_plan.skeleton import (
     _dense_junctions,
     _directions,
     _layout_penalty,
+    _miss_penalty,
     _open_sides,
     _reflex_vertices,
     find_mouths,
@@ -262,7 +263,9 @@ def test_方位跟周邊多數街道_單一斜街不帶動格網():
     assert _directions([m("W", 0), m("W", 0), m("E", 0.6), m("E", 11.4), m("N", 0), m("N", 0)]) == [(0.0, 0.0)]
     # 周邊多數都斜時，只給順著街道的方位，不再端出正交案
     assert _directions([m("N", 19), m("N", 21), m("N", 23), m("E", 1)]) == [(21.0, 0.0)]
-    assert _directions([m("N", 0), m("S", 15)]) == [(0.0, 0.0), (15.0, 0.0)]
+    # 兩組街道同數才並列；單一條斜街不成一組（使用者 2026-12-31 同意修正）
+    assert _directions([m("N", 0), m("S", 0), m("N", 15), m("S", 15)]) == [(0.0, 0.0), (15.0, 0.0)]
+    assert _directions([m("N", 0), m("S", 15)]) == [(0.0, 0.0)]
     assert _directions([]) == [(0.0, 0.0)]
 
 
@@ -359,3 +362,89 @@ def test_鄰區街廓_延伸到量測範圍外的長條地不計():
     long = [box(OX - 100 + i * 110, OY - 600, OX + i * 110, OY - 20) for i in range(5)]
     roads = s.buffer(700, join_style=2).difference(unary_union([s, *small, *long]))
     assert neighbour_block_area(s, roads) == pytest.approx(4000, rel=0.05)
+
+
+# ── 三案練習查出的缺點（2026-12-31 修）──
+
+
+def _notched(deg=0.0):
+    """凹口把橫路切成東西兩段，凹口內緊貼東段有既有道路；西段東端沒有路可接。"""
+    site = box(OX, OY, OX + 400, OY + 200).difference(box(OX + 150, OY + 60, OX + 250, OY + 201))
+    roads = unary_union([box(OX - 10, OY - 50, OX, OY + 250), box(OX + 240, OY + 60, OX + 250, OY + 250), box(OX - 10, OY - 10, OX + 410, OY)])
+    return [affinity.rotate(g, deg, origin=(OX, OY)) for g in (site, roads)]
+
+
+def test_凹形基地_一段的延伸不得把另一段的斷頭補回來():
+    site, roads = _notched()
+    k = _build(site, roads, [Line("u", OX + 75), Line("u", OX + 325)], [Line("v", OY + 120)], 10, (60, 90))
+    # 西段收在 u=75 的路口，路口以東到凹口之間不得有路
+    assert k.roads.intersection(box(OX + 81, OY + 100, OX + 150, OY + 140)).area == pytest.approx(0, abs=1)
+    # 東段照樣要接到凹口內的既有道路
+    assert k.roads.intersection(box(OX + 250, OY + 115, OX + 320, OY + 125)).area == pytest.approx(700, abs=1)
+    assert not any("斷頭" in w for w in k.warnings)
+
+
+def test_凹口只切掉部分路寬時也不得把斷頭補回來():
+    site, roads = _notched()
+    site = site.union(box(OX + 150, OY + 60, OX + 250, OY + 119))  # 凹口底在路中線下 1 m，路面下緣 4 m 仍相連
+    k = _build(site, roads, [Line("u", OX + 75), Line("u", OX + 325)], [Line("v", OY + 120)], 10, (60, 90))
+    assert k.roads.intersection(box(OX + 81, OY + 100, OX + 149, OY + 140)).area == pytest.approx(0, abs=1)
+
+
+def test_斜的凹口邊不會在另一段留下路面碎片():
+    site, roads = _notched()
+    site = site.union(Polygon([(OX + 150, OY + 60), (OX + 210, OY + 60), (OX + 150, OY + 200)]))
+    k = _build(site, roads, [Line("u", OX + 75), Line("u", OX + 325)], [Line("v", OY + 120)], 10, (60, 90))
+    assert k.roads.intersection(box(OX + 81, OY + 100, OX + 230, OY + 140)).area == pytest.approx(0, abs=0.1)
+
+
+def test_凹形基地_斜邊界上的路仍然鋪滿到界():
+    """延伸是為了補滿斜邊界的三角缺口；限制延伸後缺口不得出現。"""
+    site = Polygon([(OX, OY), (OX + 400, OY), (OX + 340, OY + 200), (OX + 250, OY + 200), (OX + 220, OY + 60), (OX + 150, OY + 60), (OX + 120, OY + 200), (OX, OY + 200)])
+    roads = site.buffer(12, join_style=2).difference(site)
+    k = _build(site, roads, [Line("u", OX + 75), Line("u", OX + 320)], [Line("v", OY + 120)], 10, (60, 90))
+    want = box(OX - 9, OY + 115, OX + 409, OY + 125).intersection(site).area
+    assert k.roads.intersection(box(OX - 9, OY + 115, OX + 409, OY + 125)).area == pytest.approx(want, rel=1e-6)
+
+
+def _m(side, deg):
+    a = math.radians(deg + (90 if side in "NS" else 0))
+    return Mouth(side, 0.0, 10.0, abs(deg), (0.0, 0.0), (math.cos(a), math.sin(a)))
+
+
+def test_某軸只有一條斜街時不得帶動格網():
+    assert _directions([_m("W", 0), _m("E", 1), _m("N", 15)]) == [(0.0, 0.0)]
+    assert _directions([_m("N", 15)]) == [(0.0, 0.0)]
+    assert _directions([_m("N", 0), _m("S", 0), _m("N", 1), _m("N", 15), _m("S", 15)]) == [(0.0, 0.0)]  # 兩條斜的仍是少數
+    # 另一向也有同方位的街道，就不是單一條斜街，而是周邊紋理整個轉了方向
+    assert _directions([_m("N", 15), _m("W", 14), _m("E", 16)]) == [(15.0, 15.0)]
+
+
+def test_產生器_某軸只有一條斜街時四張草案都不歪():
+    s = _site()
+    ring = s.buffer(20, join_style=2).difference(s)
+    lean = affinity.rotate(box(OX + 175, OY + H, OX + 185, OY + H + 150), 15, origin=(OX + 180, OY + H))
+    west = box(OX - 150, OY + 75, OX, OY + 85)
+    sks, mouths, _ = generate_skeletons(s, unary_union([ring, lean, west]))
+    assert [m.side for m in mouths if m.skew > 8] == ["N"]  # 斜街確實有被偵測到
+    assert sks and all(k.skew == 0 for k in sks)
+    assert any(q.mouths and q.axis == "u" for k in sks for q in k.lines)  # 格網不歪，街口仍可接
+
+
+def test_接不到半數街口才扣_差愈多扣愈多():
+    assert _miss_penalty(7, 7) == 0 and _miss_penalty(0, 0) == 0  # 周邊沒有街口時不扣
+    assert _miss_penalty(1, 7) > _miss_penalty(2, 7) > 0
+    assert _miss_penalty(1, 2) == _miss_penalty(5, 7) == 0  # 接到半數以上不扣，留給街廓尺度決定
+
+
+def test_周邊街口多時首選方案至少接到半數():
+    """仿九六：找到的街口多，舊評分的首選只接 2 個。"""
+    site = box(OX, OY, OX + 234, OY + 166).difference(box(OX + 178, OY + 119, OX + 235, OY + 167))
+    parts = [site.envelope.buffer(12, join_style=2).difference(site)]
+    parts += [box(OX + u - 4, OY + 166, OX + u + 4, OY + 316) for u in (112, 162)]
+    parts += [box(OX + u - 4, OY - 150, OX + u + 4, OY) for u in (46, 167)]
+    parts += [box(OX - 150, OY + 121, OX, OY + 129), box(OX + 234, OY + 72, OX + 384, OY + 80)]
+    roads = unary_union(parts)
+    sks, mouths, _ = generate_skeletons(site, roads)
+    assert len(mouths) == 6
+    assert sks[0].connected >= 3

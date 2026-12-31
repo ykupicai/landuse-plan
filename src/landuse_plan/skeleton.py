@@ -36,6 +36,7 @@ _NEAR_R = 250.0  # 量鄰區街廓的範圍
 _SERVED = 3.0  # 邊界距既有道路在此內視為已臨路
 _ALIGN = 5.0  # 對側街口差距在此內視為同一條路
 _OFFSET_WARN = 30.0  # 5～30 m 為錯位路口
+_MISS_COST = 4.0  # 既有街口一個都沒接的扣分；接到半數即不扣。合成基地試出的最小有效值，待真實案校準
 _MIN_SIDE = 25.0  # 路線離平行邊界不足此距離者，切出的地無法使用
 
 
@@ -245,15 +246,16 @@ def _build(
     far = 1000
     for ln, cross in [(k, vs) for k in us] + [(k, us) for k in vs]:
         full = LineString([(ln.c, y0 - far), (ln.c, y1 + far)] if ln.axis == "u" else [(x0 - far, ln.c), (x1 + far, ln.c)])
-        for seg in _lines(full.intersection(site)):
-            i = 1 if ln.axis == "u" else 0
-            a, b = sorted(p[i] for p in (seg.coords[0], seg.coords[-1]))
+        i = 1 if ln.axis == "u" else 0
+        spans = sorted(sorted(p[i] for p in (seg.coords[0], seg.coords[-1])) for seg in _lines(full.intersection(site)))
+        for n, (a, b) in enumerate(spans):
+            # 延伸最多到同一條線的下一段為止；凹口只切掉部分路寬時，兩段的路面仍相連，光看相連擋不住
+            reach = (spans[n - 1][1] if n else a - far, spans[n + 1][0] if n + 1 < len(spans) else b + far)
             ends = [a, b]
             for e in (0, 1):
                 pt = Point((ln.c, ends[e]) if ln.axis == "u" else (ends[e], ln.c))
-                out = -far if e == 0 else far  # 伸到界外再裁，確保接到邊界
                 if served.distance(pt) <= _SERVED:
-                    ends[e] += out
+                    ends[e] = reach[e]  # 伸到界外再裁，確保接到邊界
                     continue
                 inner = [k.c for k in cross if a < k.c < b]
                 stop = (min(inner) if e == 0 else max(inner)) if inner else None
@@ -262,10 +264,13 @@ def _build(
                     ends[e] = stop - width / 2 if e == 0 else stop + width / 2
                 else:
                     warn.append(f"{ln.axis}={ln.c:.0f} 有一端接不到道路（斷頭，須預留延伸或迴車）")
-                    ends[e] += out
+                    ends[e] = reach[e]
             if ends[0] < ends[1]:
                 h = width / 2
-                strips.append(box(ln.c - h, ends[0], ln.c + h, ends[1]) if ln.axis == "u" else box(ends[0], ln.c - h, ends[1], ln.c + h))
+                strip = box(ln.c - h, ends[0], ln.c + h, ends[1]) if ln.axis == "u" else box(ends[0], ln.c - h, ends[1], ln.c + h)
+                # 只留這一段自己的路面：凹形基地上，延伸會越過凹口蓋到另一段，把已收掉的斷頭補回來
+                core = LineString([(ln.c, a), (ln.c, b)] if ln.axis == "u" else [(a, ln.c), (b, ln.c)])
+                strips += [p for p in _polys(strip.intersection(site)) if p.intersection(core).length > 0.5]
     roads = unary_union(strips).intersection(site) if strips else Polygon()
     if any(p.distance(roads_out) > _SERVED for p in _polys(roads)):
         warn.append("有道路未與區外道路相連")
@@ -336,6 +341,14 @@ def _layout_penalty(sk: Skeleton, site_area: float, dmax: float, near: float | N
     return 2 * cv + 2 * fit + 3 * waste + 15 * max(0.0, waste - 0.15) + 5 * deep + 30 * over
 
 
+def _miss_penalty(connected: int, total: int) -> float:
+    """接不到半數既有街口才扣，差愈多扣愈多；周邊沒有街口時不扣。
+
+    不從第一個漏接就扣：街口少的基地會因此犧牲「街廓尺度與鄰區相近」。
+    """
+    return _MISS_COST * max(0.0, 1 - 2 * connected / total) if total else 0.0
+
+
 def _offset_warnings(sk: Skeleton, mouths: list[Mouth]) -> list[str]:
     out = []
     for ln in sk.lines:
@@ -357,8 +370,11 @@ def _mouth_turn(m: Mouth) -> float:
 def _directions(mouths: list[Mouth]) -> list[tuple[float, float]]:
     """要試的 (縱線轉角, 橫線轉角)：各軸取周邊**多數**街道的方位，不讓單一斜街帶動整個格網。
 
-    同數才並列；該軸沒有街道時沿用基地邊界方向（0）。
+    同數才並列；該軸沒有街道，或只有一條斜街而另一向也沒有同方位的街道時，沿用基地邊界方向（0）。
     """
+    turns = [_mouth_turn(m) for m in mouths]
+    # 斜的方位至少要兩條街支持（含另一向的街道：周邊紋理整個轉向時，兩向轉角相同）
+    backed = lambda a: abs(a) <= _NEW_DIR or sum(abs(t - a) <= _NEW_DIR for t in turns) >= 2  # noqa: E731
     axes = []
     for sides in ("NS", "EW"):
         groups: list[list[float]] = []
@@ -368,7 +384,7 @@ def _directions(mouths: list[Mouth]) -> list[tuple[float, float]]:
             else:
                 groups.append([t])
         top = max(map(len, groups), default=0)
-        mean = [sum(g) / len(g) for g in groups if len(g) == top]
+        mean = [sum(g) / len(g) for g in groups if len(g) == top and backed(sum(g) / len(g))]
         axes.append(list(dict.fromkeys(0.0 if abs(a) <= _NEW_DIR else float(round(a)) for a in mean if abs(a) <= _MAX_SKEW)) or [0.0])
     return [(u, v) for u in axes[0] for v in axes[1]]
 
@@ -435,7 +451,7 @@ def generate_skeletons(
                         sk.warnings = list(dict.fromkeys(sk.warnings + _offset_warnings(sk, mouths) + _dense_junctions(sk.roads, s, rd, mouths)))
                         sk.skew = round(abs(tu - tv), 1)
                         # 沿界開路與偏離正交都有代價，沒有好處就不採用
-                        sk.score = su + sv + _layout_penalty(sk, s.area, depth[1], near_area * s.area / site.area if near_area else None) + 0.8 * len(sk.warnings) + _PERIM_COST * len(per) + sk.skew / 30
+                        sk.score = su + sv + _layout_penalty(sk, s.area, depth[1], near_area * s.area / site.area if near_area else None) + 0.8 * len(sk.warnings) + _PERIM_COST * len(per) + sk.skew / 30 + _miss_penalty(sk.connected, len(mouths0))
                         found.append(sk)
         found.sort(key=lambda k: k.score)
         for sk in found[:60]:
