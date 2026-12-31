@@ -19,8 +19,8 @@ CASES = {
     "相鄰一律為零": ("return length if length >= _TOUCH_MIN else 0.0", "return 0.0"),
     "細絲把兩塊連成一塊": ("_polys(unary_union([g]).buffer(-_SLIVER))", "_polys(unary_union([g]).buffer(0))"),
     "基地邊界也當路緣": ("n < _EDGE_MIN or LineString([a, b]).intersection(rim).length > 0.5 * n", "n < _EDGE_MIN"),
-    "歪斜一律零": ("return abs(sum(d * n", "return 0 * abs(sum(d * n"),
-    "單向道路當成垂直": ("    if not cross:\n        return None", "    if not cross:\n        return 0.0"),
+    "歪斜一律零": ("return abs(off), base", "return 0.0, base"),
+    "單向道路當成垂直": ("    if not cross:\n        return None", "    if not cross:\n        return 0.0, base, base + 90"),
     "歪斜門檻放寬": ('<= r["道路偏離垂直上限_度"]', '<= 3 * r["道路偏離垂直上限_度"]'),
     "歪斜門檻收緊": ('<= r["道路偏離垂直上限_度"]', '<= 0.4 * r["道路偏離垂直上限_度"]'),
     "沒劃也通過": ('WARN, "未劃，也沒有寫理由"', 'PASS, "未劃，也沒有寫理由"'),
@@ -42,6 +42,13 @@ CASES = {
     "街廓上限不看型態": ('block_max = d["深度"][1] * d["長度"][1]', 'block_max = 12600'),
     "街廓過大不警示": ("PASS if _snap(a, block_max) <= block_max else WARN", "PASS"),
     "型態打錯不報": ("if housing not in dims:", "if False:"),
+    "歪斜一律只提示": ("elif f.skew_matched:", "elif True:"),
+    "周邊斜街不採計": ("elif f.skew_matched:", "elif False:"),
+    "只比一個方向": ("_streets_follow(worst[1:], outer, site)", "_streets_follow(worst[1:2], outer, site)"),
+    "遠處街道也算": ("_STREET_R = 100.0", "_STREET_R = 2000.0"),
+    "裁切線當成街道": ("for e in _edges(p, zone)]", "for e in _edges(p, site)]"),
+    "短路緣也算街道": ("_STREET_MIN = 30.0", "_STREET_MIN = 0.0"),
+    "公兒不算公園": ('(name, *r["視同"].get(name, ()))', "(name,)"),
     "沒給道路當通過": ('Check(k, UNKNOWN, "未提供既有道路', 'Check(k, PASS, "未提供既有道路'),
     "斷頭不報": ("    elif dead:", "    elif False:"),
     "路端一律當接上": ("math.inf if existing.is_empty else end.distance(existing)", "0.0"),
@@ -61,7 +68,7 @@ CASES = {
     "住宅壓建物也算公設": ('if k not in r["非公設用地"]', ""),
     "保留與否自行假設": ("if c.keep_buildings is None:", "if False:"),
     "要保留也放行": ("WARN if c.keep_buildings else PASS", "PASS"),
-    "警示不排前": ("order = {WARN: 0, UNKNOWN: 1, PASS: 2}", "order = {WARN: 2, UNKNOWN: 1, PASS: 0}"),
+    "警示不排前": ("{WARN: 0, UNKNOWN: 1, NOTE: 2, PASS: 3}", "{WARN: 3, UNKNOWN: 2, NOTE: 1, PASS: 0}"),
 }
 
 

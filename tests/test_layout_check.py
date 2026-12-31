@@ -5,7 +5,7 @@ from shapely.affinity import rotate, skew, translate
 from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.ops import unary_union
 
-from landuse_plan.layout_check import PASS, UNKNOWN, WARN, CaseInputs, check_layout, judge, measure, to_text
+from landuse_plan.layout_check import NOTE, PASS, UNKNOWN, WARN, CaseInputs, check_layout, judge, measure, to_text
 from landuse_plan.skeleton import load_rules
 
 ANGLES = (0, 3.7, 27, 45, 118)
@@ -292,3 +292,61 @@ def test_沒給道路或建物是不明不是通過():
     for item in ("路端", "臨路比", "住宅離路距離", "公設壓到建物"):
         assert _get(checks, item).status == UNKNOWN
     assert _get(check_layout(*_park(5000), FULL, existing_roads=Polygon()), "路端").status == UNKNOWN  # 沒劃道路
+
+
+# ── 門檻調整（2026-12-31，待辦 B5）──
+
+
+@pytest.mark.parametrize("deg", ANGLES)
+def test_道路歪斜_周邊兩個方向都有平行街道才改為提示(deg):
+    site, uses, bad = _layout(deg, shear=10)
+    st = lambda *g: _put(unary_union(g), deg)  # noqa: E731
+    slant = lambda x: skew(box(x, 100, x + 80, 110), ys=10, origin=(x, 105))  # noqa: E731  與區內歪斜的路平行
+    straight, upright = box(-90, 100, -10, 110), box(95, 230, 105, 310)
+
+    def run(existing):
+        return _get(check_layout(site, uses, bad, FULL, existing_roads=existing), "道路垂直")
+
+    assert run(st(slant(-90), upright)).status == NOTE
+    assert run(st(straight, upright)).status == WARN  # 周邊是正的，歪的只有自己
+    assert run(st(slant(210))).status == WARN  # 縱向沒有街道可比
+    assert run(st(slant(400), upright)).status == WARN  # 太遠，不算周邊
+    assert run(Polygon()).status == WARN
+    none = _get(check_layout(site, uses, bad, FULL), "道路垂直")
+    assert none.status == WARN and "未提供既有道路" in none.detail  # 沒資料不得放寬
+    flat = _layout(deg)
+    assert _get(check_layout(*flat, FULL, existing_roads=st(slant(-90), upright)), "道路垂直").status == PASS
+
+
+def test_比對周邊街道_裁切線與短路緣不算街道():
+    site, uses, bad = _layout(shear=10)
+    x, y = 166850, 2569750
+    run = lambda g: _get(check_layout(site, uses, bad, FULL, existing_roads=g), "道路垂直").status  # noqa: E731
+    # 周邊整片是廣場：範圍內沒有任何路緣，只有裁切出來的線
+    assert run(box(x - 900, y - 900, x + 900, y + 900)) == WARN
+    # 平行四邊形基地：裁切線會平行基地邊，也就平行區內道路；外圍廣場的內緣是正的，沒有斜的街道
+    lean = lambda g: _put(skew(g, ys=10, origin=(0, 0)), 0)  # noqa: E731
+    s2, r2 = lean(box(0, 0, 200, 200)), lean(unary_union([box(95, 0, 105, 200), box(0, 95, 200, 105)]))
+    plaza = box(x - 900, y - 900, x + 1100, y + 1100).difference(box(x - 20, y - 20, x + 220, y + 260))
+    c = check_layout(s2, {"道路": r2, "住宅": s2.difference(r2)}, {}, FULL, existing_roads=plaza)
+    assert _get(c, "道路垂直").status == WARN
+    stub = skew(box(x - 40, y + 100, x - 26, y + 110), ys=10, origin=(x - 40, y + 105))  # 只有 14 m
+    assert run(unary_union([stub, box(x + 95, y + 230, x + 105, y + 310)])) == WARN
+
+
+def test_公園兼兒童遊樂場_用一千平方公尺且算有劃公園():
+    ok = check_layout(*_park(1100, name="公園兼兒童遊樂場"), FULL)
+    assert _get(ok, "公園兼兒童遊樂場第1處").status == PASS and _get(ok, "公設_公園").status == PASS
+    assert _get(check_layout(*_park(950, name="公園兼兒童遊樂場"), FULL), "公園兼兒童遊樂場第1處").status == WARN
+    assert _get(check_layout(*_park(4100, name="公園兼兒童遊樂場"), FULL), "公園類占比").status == PASS
+    assert _get(check_layout(*_park(1100), FULL), "公園第1處").status == WARN  # 一般公園仍是 5,000
+    c = check_layout(*_park(4100, name="公園兼兒童遊樂場"), FULL, existing_roads=Polygon())
+    assert _get(c, "公園兼兒童遊樂場臨路比第1處").status == WARN
+
+
+def test_文字輸出提示排在通過之前():
+    site, uses, bad = _layout(shear=10)
+    x, y = 166850, 2569750
+    st = unary_union([_put(skew(box(-90, 100, -10, 110), ys=10, origin=(-90, 105)), 0), box(x + 95, y + 230, x + 105, y + 310)])
+    kinds = [t[1:3] for t in to_text(check_layout(site, uses, bad, FULL, existing_roads=st)).splitlines()]
+    assert "提示" in kinds and kinds.index("提示") < kinds.index("通過") and "提示" not in kinds[kinds.index("通過") :]

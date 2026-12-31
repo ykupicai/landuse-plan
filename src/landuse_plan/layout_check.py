@@ -19,12 +19,14 @@ from shapely.ops import unary_union
 from .evaluate import _snap
 from .skeleton import _polys, load_rules
 
-PASS, WARN, UNKNOWN = "通過", "警示", "不明"
+PASS, WARN, UNKNOWN, NOTE = "通過", "警示", "不明", "提示"
 
 _SLIVER = 0.1  # 先侵蝕掉差集留下的細絲，再量相鄰（見 CLAUDE.md 已知陷阱 10）
 _TOUCH = 0.3  # 相鄰探測距離
 _TOUCH_MIN = 1.0  # 不足 1 m 視為只碰到角，不算相鄰
 _EDGE_MIN = 15.0  # 短於此的路緣是截角或路口，不拿來量方向
+_STREET_R = 100.0  # 比對周邊街道方向的範圍
+_STREET_MIN = 30.0  # 同方向的既有路緣合計達此長度才算有街道
 _END_TURN = 150.0  # 路緣在路端回頭約 180 度；累積轉角達此值才算路端
 _END_MAX = 40.0  # 路端（含截角、圓形迴車道的半圈）的路緣長度上限
 _HIT_MIN = 1.0  # 壓到建物不足 1 ㎡ 視為數化誤差
@@ -51,6 +53,7 @@ class LayoutFacts:
     nuisance_m: dict[str, float]  # 各嫌惡設施直接鄰住宅的長度
     road_skew: float | None  # 內部道路偏離垂直的最大角度；只有單向道路時為 None
     squareness: tuple[float, ...]  # 住宅各塊方正度，順序同 pieces["住宅"]
+    skew_matched: bool | None = None  # 最歪的那片道路，兩個方向在周邊都有平行的既有街道；沒給既有道路為 None
     # 以下沒給既有道路或建物圖資時為 None（無法判定），不是 0
     road_end_gaps: tuple[tuple[float, float, float], ...] | None = None  # 每個路端的 (x, y, 距既有道路公尺)
     frontage: dict[str, tuple[float, ...]] | None = None  # 各用地每一塊的臨路比，順序同 pieces
@@ -100,8 +103,8 @@ def _edges(road: Polygon, site: BaseGeometry) -> list[tuple[float, float]]:
     return out
 
 
-def _skew(road: Polygon, site: BaseGeometry) -> float | None:
-    """以最長的一組方向為準，另一組偏離 90 度多少（邊長加權平均）。"""
+def _skew(road: Polygon, site: BaseGeometry) -> tuple[float, float, float] | None:
+    """（偏離垂直的角度, 主方向, 另一方向）。以最長的一組方向為準，另一組取邊長加權平均。"""
     edges = _edges(road, site)
     if not edges:
         return None
@@ -110,7 +113,16 @@ def _skew(road: Polygon, site: BaseGeometry) -> float | None:
     cross = [(gap(t, base) % 180 - 90, n) for t, n in edges if abs(gap(t, base)) > 45]
     if not cross:
         return None
-    return abs(sum(d * n for d, n in cross) / sum(n for _, n in cross))
+    off = sum(d * n for d, n in cross) / sum(n for _, n in cross)
+    return abs(off), base, (base + 90 + off) % 180
+
+
+def _streets_follow(dirs: tuple[float, ...], existing: BaseGeometry, site: BaseGeometry) -> bool:
+    """每個方向在周邊都找得到平行的既有街道。"""
+    zone = site.buffer(_STREET_R)
+    # 以裁切範圍當作「基地」傳入，裁切線才不會被當成路緣
+    edges = [e for p in _polys(existing.intersection(zone)) for e in _edges(p, zone)]
+    return all(sum(n for t, n in edges if abs((t - d + 90) % 180 - 90) <= 5) >= _STREET_MIN for d in dirs)
 
 
 def _road_ends(road: Polygon) -> list[LineString]:
@@ -190,7 +202,9 @@ def measure(
         raise ValueError(f"用地加總 {total:,.0f} ㎡ 與基地 {site.area:,.0f} ㎡ 不符，或有重疊、漏空")
     parts = {k: _pieces(g) for k, g in uses.items()}
     homes = uses.get("住宅", Polygon())
-    ends = frontage = far = hits = None
+    skews = [s for p in parts.get("道路", ()) if (s := _skew(p, site)) is not None]
+    worst = max(skews) if skews else None
+    ends = frontage = far = hits = matched = None
     if existing_roads is not None:
         # 差集留下的零寬細絲會變成不存在的臨路，先侵蝕掉（CLAUDE.md 已知陷阱 10）
         inner = uses.get("道路", Polygon())
@@ -198,17 +212,18 @@ def measure(
         solid = unary_union([g.buffer(-_SLIVER) for g in (inner, outer)])
         ends = _end_gaps(inner, outer.buffer(-_SLIVER).buffer(_SLIVER))
         frontage = {k: tuple(_near_length(p, solid) / p.length for p in v) for k, v in parts.items() if k != "道路"}
+        matched = _streets_follow(worst[1:], outer, site) if worst else None
         far = homes.difference(solid.buffer(reach + _SLIVER)).area / homes.area if homes.area else None
     if buildings is not None:
         built = unary_union([buildings])
         hits = {k: a for k, g in uses.items() if (a := g.intersection(built).area) >= _HIT_MIN}
-    skews = [s for p in parts.get("道路", ()) if (s := _skew(p, site)) is not None]
     return LayoutFacts(
         site_area=site.area,
         areas={k: g.area for k, g in uses.items()},
         pieces={k: tuple(p.area for p in v) for k, v in parts.items()},
         nuisance_m={k: _touch_length(g, homes) for k, g in nuisances.items()},
-        road_skew=max(skews) if skews else None,
+        road_skew=worst[0] if worst else None,
+        skew_matched=matched,
         squareness=tuple(p.area / p.minimum_rotated_rectangle.area for p in parts.get("住宅", ())),
         road_end_gaps=ends,
         frontage=frontage,
@@ -222,7 +237,7 @@ def _judge_public(f: LayoutFacts, c: CaseInputs, r: dict) -> list[Check]:
     out = []
     need = list(r["必備公設"]) + [x for x in c.shortages or () if x not in r["必備公設"]]
     for name in need:
-        a = f.areas.get(name, 0.0)
+        a = sum(f.areas.get(k, 0.0) for k in (name, *r["視同"].get(name, ())))
         if a > 0:
             out.append(Check(f"公設_{name}", PASS, f"劃 {a:,.0f} ㎡（{a / f.site_area:.1%}）"))
         elif c.reasons.get(name):
@@ -267,7 +282,13 @@ def _judge_shape(f: LayoutFacts, r: dict, block_max: float) -> list[Check]:
         out.append(Check("道路垂直", UNKNOWN, "沒有兩向內部道路可比較"))
     else:
         ok = f.road_skew <= r["道路偏離垂直上限_度"]
-        out.append(Check("道路垂直", PASS if ok else WARN, f"偏離垂直 {f.road_skew:.1f} 度"))
+        text = f"偏離垂直 {f.road_skew:.1f} 度"
+        if ok:
+            out.append(Check("道路垂直", PASS, text))
+        elif f.skew_matched:
+            out.append(Check("道路垂直", NOTE, text + "，周邊有同方向的既有街道；請確認不是只遷就單一街口"))
+        else:
+            out.append(Check("道路垂直", WARN, text + ("，未提供既有道路，無法比對周邊" if f.skew_matched is None else "，周邊沒有同方向的既有街道")))
     for i, (a, q) in enumerate(zip(f.pieces.get("住宅", ()), f.squareness), 1):
         out.append(Check(f"住宅街廓第{i}塊", PASS if _snap(a, block_max) <= block_max else WARN, f"{a:,.0f} ㎡（上限參考 {block_max:,.0f}），方正度 {q:.2f}"))
     return out
@@ -347,6 +368,6 @@ def check_layout(
 
 
 def to_text(checks: list[Check]) -> str:
-    """先列警示與不明，再列通過。"""
-    order = {WARN: 0, UNKNOWN: 1, PASS: 2}
+    """先列警示、不明、提示，再列通過。"""
+    order = {WARN: 0, UNKNOWN: 1, NOTE: 2, PASS: 3}
     return "\n".join(f"[{c.status}] {c.item}：{c.detail}" for c in sorted(checks, key=lambda c: order[c.status]))
