@@ -73,7 +73,7 @@ def lay(w0, um):
     Wl, l0 = [p['Wn'], p['Wb']], off(3.75); a1, a2, am = X(*l0[0], I[0], I[1]), X(*l0[1], *Wl), l0[2]
     b = off(14.2)[2]; pW, pE = perp(b, I), foot(b, *Wl)
     s1, s2 = un(um, 7.5), un(um, 50); s3 = perp(s2, I)
-    m1, m2 = un(166, 7.5), un(166, 60); m3 = perp(m2, I)
+    m1, m2 = un(155.5, 7.5), un(155.5, 60); m3 = perp(m2, I)
     def ring(q, r):                                  # 內緣上 q 到 r 之間的折點
         L = LineString(I); a, c = L.project(Point(q)), L.project(Point(r)); return [z for z in I if a+.01 < L.project(Point(z)) < c-.01]
     front = [a1, am, a2, pE, b, pW]
@@ -124,8 +124,8 @@ def bis(fn, lo, hi, target):                         # fn 隨參數遞增
     for _ in range(30):
         m = (lo+hi)/2; lo, hi = (m, hi) if fn(m) < target else (lo, m)
     return round(lo, 1)
-UM = bis(lambda m: lay(180, m)[0]['停車場'].area, 40, 90, 2600)
-W0 = bis(lambda m: -lay(m, UM)[0]['滯洪池'].area, 165, 200, -.06*SITE.area)
+UM = bis(lambda m: lay(180, m)[0]['停車場'].area, 40, 90, 2050*(SITE.area/TOTAL))
+W0 = bis(lambda m: -lay(m, UM)[0]['滯洪池'].area, 165, 200, -5600.0*(SITE.area/TOTAL))
 def build5():
     G, p = lay(W0, UM); S0 = G['基地']; inn = [G[k] for k in ('前綠', '停車場', 'D', 'A')]
     road = G['外框'].difference(unary_union(inn)); lots = [G[k] for k in ('C', 'B', 'A', 'D')]
@@ -145,13 +145,13 @@ def stakes(use):                                     # 樁位：各用地折點�
 def detail():
     use, G, p = build5(); R = lambda *q: Polygon([bl(*c) for c in q])
     d = {'bld': [('A倉', None), ('B倉', R((98, 24), (180, 24), (180, 170), (98, 170))), ('C倉', R((11, 24), (88, 24), (88, 58), (11, 58))),
-                 ('D棟 貨運站', Polygon([un(136, 12), un(160, 12), un(160, 56), un(136, 56)]))],
-         'yard': [R((0, 119), (34, 119), (34, 190), (0, 190)), R((55, 62), (98, 62), (98, 170), (55, 170)), None, Polygon([un(71, 9), un(136, 9), un(136, 50), un(71, 50)])]}
+                 ('D棟 貨運站', Polygon([un(125.5, 12), un(149.5, 12), un(149.5, 56), un(125.5, 56)]))],
+         'yard': [R((0, 119), (34, 119), (34, 190), (0, 190)), R((55, 62), (98, 62), (98, 170), (55, 170)), None, Polygon([un(60.5, 9), un(125.5, 9), un(125.5, 50), un(60.5, 50)])]}
     d['bld'][0] = ('A倉', R((-43, 122), (0, 122), (0, 217), (-43, 217)))
     d['need'] = nd = {n: math.ceil(max(q.area-500, 0)/350) for n, q in d['bld']}      # 建技§59：逾500㎡部分每350㎡一輛
-    d['car'] = {'B倉': None, 'C倉': None, 'A倉': stalls(bl(-39, 221), V, W, nd['A倉'], 2.5, 5.5), 'D棟 貨運站': stalls(un(128, 51), U, Un, nd['D棟 貨運站'], 2.5, 5.5)}
+    d['car'] = {'B倉': None, 'C倉': None, 'A倉': stalls(bl(-39, 221), V, W, nd['A倉'], 2.5, 5.5), 'D棟 貨運站': stalls(un(117.5, 51), U, Un, nd['D棟 貨運站'], 2.5, 5.5)}
     d['truck'] = stalls(un(24, 12), U, Un, 8, 4, 18)
-    d['fleet'] = stalls(un(72, 38), U, Un, 6, 3.5, 12)      # 貨運業營業車輛停車位（以最嚴的貨櫃貨運業 45 輛×1/8）
+    d['fleet'] = stalls(un(61.5, 38), U, Un, 6, 3.5, 12)      # 貨運業營業車輛停車位（以最嚴的貨櫃貨運業 45 輛×1/8）
     d['use'], d['lots'] = use, use['產業用地']; d['iso'] = unary_union(d['lots']).intersection(BAND)
     t = [np.array(z) for z in (F0, F1, F2)]; a, b = FR.interpolate(9.5).coords[0], FR.interpolate(69.5).coords[0]
     d['lane'] = Polygon([a, tuple(F1), b]+[tuple(z) for z in lane_in()])

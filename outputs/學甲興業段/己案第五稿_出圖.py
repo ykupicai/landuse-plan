@@ -5,7 +5,10 @@ from matplotlib import font_manager as fm
 from matplotlib.patches import PathPatch, Patch
 from matplotlib.path import Path
 import numpy as np
-fp='/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'; fm.fontManager.addfont(fp); plt.rcParams['font.family']=fm.FontProperties(fname=fp).get_name(); plt.rcParams['axes.unicode_minus']=False
+import os
+fp='/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc'
+if not os.path.exists(fp): fp='C:/Windows/Fonts/msjh.ttc'
+fm.fontManager.addfont(fp); plt.rcParams['font.family']=fm.FontProperties(fname=fp).get_name(); plt.rcParams['axes.unicode_minus']=False
 C={'產業用地':'#c9a3cf','道路':'#ffffff','綠地':'#8cc276','滯洪池':'#7db7de','停車場':'#c9c9c9'}
 def draw(ax,g,**kw):
     for q in polys(g):
@@ -37,7 +40,7 @@ for (w,ln),pt in zip(d['cl'],(None,None)): draw(ax,LineString(ln.coords[:2]).buf
 ax.annotate('主出入口 15 m',(54,464),(95,482),fontsize=10.5,arrowprops=dict(arrowstyle='->')); ax.annotate('副出入口 13.9 m',(7,424),(-33,446),fontsize=10.5,arrowprops=dict(arrowstyle='->')); ax.text(16,468,'台19線',fontsize=11,rotation=33)
 def lab(x,y,s,fs=9,**k): ax.text(x,y,s,ha='center',va='center',fontsize=fs,**k)
 for w,(v0,v1,ww,s) in enumerate([(0,34,150,'A卸貨場\n深34 m'),(55,98,115,'B卸貨場\n深43 m'),(-22,43.5,76,'C卸貨場\n深34 m')]): lab(*bl((v0+v1)/2,ww),s)
-lab(*un(108,24),'貨運站\n調度場',9); ax.annotate('營業車輛 6 格',un(90,48),(-34,300),fontsize=9.5,arrowprops=dict(arrowstyle='->'))
+lab(*un(97.5,24),'貨運站\n調度場',9); ax.annotate('營業車輛 6 格',un(79.5,48),(-34,300),fontsize=9.5,arrowprops=dict(arrowstyle='->'))
 for n,s in(('滯洪池','滯洪池'),): p=use[n].representative_point(); lab(p.x,p.y,s)
 p=use['停車場'].centroid; ax.annotate('貨車待車 8 格',(p.x-6,p.y),(-33,p.y-8),fontsize=9.5,arrowprops=dict(arrowstyle='->'))
 lab(*un(150,0),'主路 15 m',8.5,rotation=-63); lab(*bl(0,104),'副路 10 m（雙向）',8.5,rotation=-13)
